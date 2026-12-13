@@ -72,6 +72,10 @@ impl Request {
                     RetentionCommand::Close { operation } => format!("close:{operation}"),
                 }
             }
+            Operation::PullMutation { mutation } => {
+                mutation.validate()?;
+                format!("pull:{}", mutation.operation_id)
+            }
             _ => {
                 return Err(
                     "operation is not supported by the strict credential entry point".into(),
@@ -127,6 +131,15 @@ impl OperationCredentialRequest {
                 || self.payload_sha256 != chunk.payload_sha256
             {
                 return Err("chunk issuance must bind its original operation and bytes".into());
+            }
+        }
+        if let Operation::PullMutation { mutation } = &self.request.operation {
+            if self.operation_id != mutation.operation_id
+                || self.payload_sha256 != format!("{:x}", Sha256::digest([]))
+            {
+                return Err(
+                    "pull issuance must bind its original operation and empty payload".into(),
+                );
             }
         }
         let receipt = OperationCredentialReceipt {

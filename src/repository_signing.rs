@@ -1,5 +1,6 @@
 //! Domain-separated Ed25519 author attestations over canonical native commits.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 #[path = "repository_external_signatures.rs"]
 mod external;
@@ -7,6 +8,162 @@ pub use external::SignatureFormat;
 const DOMAIN: &[u8] = b"wasm-git.author.commit.v1\0";
 const KEY_MAGIC: &[u8] = b"WGTKEY01";
 const PUBLIC_MAGIC: &[u8] = b"WGTPUB01";
+const PUBLIC_LIMIT: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorVerificationStatus {
+    Unsigned,
+    Valid,
+    Invalid,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorVerificationReason {
+    InvalidSignature,
+    KeyRevoked,
+    KeyExpired,
+    SignatureExpired,
+    KeyMismatch,
+    KeyUnavailable,
+    ToolMissing,
+    ToolTimeout,
+    ToolError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorSignatureInfo {
+    pub format: SignatureFormat,
+    pub author: String,
+    pub timestamp: u64,
+    pub key_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorVerification {
+    pub version: u32,
+    pub commit: String,
+    pub status: AuthorVerificationStatus,
+    pub signature: Option<AuthorSignatureInfo>,
+    pub reason: Option<AuthorVerificationReason>,
+}
+
+impl AuthorVerification {
+    pub fn validate_for(&self, requested_commit: &str) -> RepositoryResult<()> {
+        require_id(requested_commit)?;
+        if self.version != 1 || self.commit != requested_commit {
+            return Err("author verification commit mismatch".into());
+        }
+        if let Some(signature) = &self.signature {
+            author(&signature.author)?;
+            require_id(&signature.key_id)?;
+            if signature.timestamp > 253_402_300_799 {
+                return Err("author timestamp exceeds supported range".into());
+            }
+        }
+        use AuthorVerificationReason::*;
+        use AuthorVerificationStatus::*;
+        match (self.status, self.signature.as_ref(), self.reason) {
+            (Unsigned, None, None)
+            | (Valid, Some(_), None)
+            | (
+                Invalid,
+                Some(_),
+                Some(InvalidSignature | KeyRevoked | KeyExpired | SignatureExpired),
+            )
+            | (
+                Unavailable,
+                Some(_),
+                Some(KeyMismatch | KeyUnavailable | ToolMissing | ToolTimeout | ToolError),
+            ) => Ok(()),
+            _ => Err("inconsistent author verification result".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorKeyInfo {
+    pub version: u32,
+    pub format: SignatureFormat,
+    pub key_id: String,
+    pub public_base64: String,
+}
+
+impl AuthorKeyInfo {
+    pub fn validate(&self) -> RepositoryResult<()> {
+        if self.version != 1 {
+            return Err("invalid author key version".into());
+        }
+        require_id(&self.key_id)?;
+        let bytes = STANDARD
+            .decode(&self.public_base64)
+            .map_err(|_| "invalid author public key encoding")?;
+        if bytes.is_empty()
+            || bytes.len() > PUBLIC_LIMIT
+            || STANDARD.encode(&bytes) != self.public_base64
+        {
+            return Err("invalid author public key size or encoding".into());
+        }
+        let key = match self.format {
+            SignatureFormat::Native => {
+                let raw: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid native author key length")?;
+                let parsed = VerifyingKey::from_bytes(&raw).map_err(|e| e.to_string())?;
+                if parsed.is_weak() {
+                    return Err("weak public key".into());
+                }
+                raw
+            }
+            SignatureFormat::Ssh => {
+                external::validate_ssh_public(&bytes)?;
+                external::key_id(2, &bytes)?
+            }
+            SignatureFormat::Openpgp => external::key_id(3, &bytes)?,
+        };
+        if crate::binary::hex(&key) != self.key_id {
+            return Err("author public key identity mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn author_key_info(format: SignatureFormat, input: &[u8]) -> RepositoryResult<AuthorKeyInfo> {
+    if input.is_empty() || input.len() > PUBLIC_LIMIT {
+        return Err("public key exceeds bounds".into());
+    }
+    let bytes = if format == SignatureFormat::Native {
+        input
+            .strip_prefix(PUBLIC_MAGIC)
+            .ok_or("invalid public key format")?
+            .to_vec()
+    } else {
+        external::import_public_bytes(format, input)?
+    };
+    let key_id = if format == SignatureFormat::Native {
+        let key: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid public key length")?;
+        crate::binary::hex(&key)
+    } else {
+        crate::binary::hex(&external::key_id(format.version(), &bytes)?)
+    };
+    let result = AuthorKeyInfo {
+        version: 1,
+        format,
+        key_id,
+        public_base64: STANDARD.encode(bytes),
+    };
+    result.validate()?;
+    Ok(result)
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorSignature {
     pub version: u32,
@@ -356,6 +513,76 @@ impl Repository {
         Ok(
             json!({"commit":info.id,"cryptographically_valid":true,"trusted":trust.is_some(),"format":match signature.version { 1 => "native", 2 => "ssh", _ => "openpgp" },"author":signature.author,"timestamp":signature.timestamp,"public_key":crate::binary::hex(&signature.public_key)}),
         )
+    }
+    /// Inspect a fixed commit without asserting organizational trust. When a
+    /// current trusted public-key snapshot is supplied, verification uses that
+    /// snapshot (including updated OpenPGP revocation/subkey information).
+    pub fn inspect_author(
+        &self,
+        revision: &str,
+        trusted_public: Option<&[u8]>,
+    ) -> RepositoryResult<AuthorVerification> {
+        require_id(revision)?;
+        let info = self.read_commit(revision)?;
+        if info.id != revision {
+            return Err("author verification revision mismatch".into());
+        }
+        let (status, signature, reason) = if let Some(signature) = &info.commit.signature {
+            let format = match signature.version {
+                1 => SignatureFormat::Native,
+                2 => SignatureFormat::Ssh,
+                3 => SignatureFormat::Openpgp,
+                _ => return Err("unsupported author signature version".into()),
+            };
+            let description = AuthorSignatureInfo {
+                format,
+                author: signature.author.clone(),
+                timestamp: signature.timestamp,
+                key_id: crate::binary::hex(&signature.public_key),
+            };
+            let verdict = if format == SignatureFormat::Native {
+                if trusted_public.is_some_and(|public| public != signature.public_key) {
+                    Err(AuthorVerificationReason::KeyMismatch)
+                } else {
+                    Ok(())
+                }
+            } else {
+                external::verify_checked(
+                    signature,
+                    &payload(&info.commit, signature)?,
+                    trusted_public,
+                )
+            };
+            match verdict {
+                Ok(()) => (AuthorVerificationStatus::Valid, Some(description), None),
+                Err(
+                    reason @ (AuthorVerificationReason::InvalidSignature
+                    | AuthorVerificationReason::KeyRevoked
+                    | AuthorVerificationReason::KeyExpired
+                    | AuthorVerificationReason::SignatureExpired),
+                ) => (
+                    AuthorVerificationStatus::Invalid,
+                    Some(description),
+                    Some(reason),
+                ),
+                Err(reason) => (
+                    AuthorVerificationStatus::Unavailable,
+                    Some(description),
+                    Some(reason),
+                ),
+            }
+        } else {
+            (AuthorVerificationStatus::Unsigned, None, None)
+        };
+        let result = AuthorVerification {
+            version: 1,
+            commit: info.id,
+            status,
+            signature,
+            reason,
+        };
+        result.validate_for(revision)?;
+        Ok(result)
     }
     #[cfg(feature = "server")]
     pub(crate) fn verify_receive_authors(

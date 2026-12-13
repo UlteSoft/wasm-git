@@ -12,6 +12,8 @@ pub const SERVER_POLICY_VERSION: u32 = 3;
 pub const NODE_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
 pub const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
+pub const REPOSITORY_READ_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub const AUTHOR_PUBLIC_KEY_BYTES: usize = REPOSITORY_READ_PAYLOAD_BYTES;
 const MAX_METADATA_BYTES: usize = 65_536;
 const HEADER_BYTES: usize = 20;
 
@@ -39,6 +41,23 @@ pub use recovery::{
 #[path = "protocol_audit.rs"]
 mod audit;
 pub use audit::*;
+#[path = "protocol_pull_mutations.rs"]
+mod pull_mutations;
+pub use pull_mutations::{
+    PullMutation, PullMutationCommand, PullMutationReceipt, PullMutationState, PullMutationStatus,
+};
+#[path = "protocol_pull_events.rs"]
+mod pull_events;
+pub use pull_events::RepositoryPullEvent;
+#[path = "protocol_repository_create.rs"]
+mod repository_create;
+pub use repository_create::{RepositoryCreateReply, RepositoryCreateRequest};
+#[path = "protocol_repository_settings.rs"]
+mod repository_settings;
+pub use repository_settings::{
+    HostingChange, HostingDelegations, HostingOutcome, HostingReply, HostingRequest, HostingRule,
+    HostingSettings, HostingShare, HostingState,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,7 +352,7 @@ impl PolicyStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefNamespace {
     Branch,
@@ -424,6 +443,26 @@ pub enum Operation {
     QueryChunk {
         chunk: ScopedChunkIdentity,
     },
+    PullMutation {
+        mutation: PullMutation,
+    },
+    HubPushBegin {
+        operation_id: String,
+        binding: UploadBinding,
+    },
+    HubPushChunk {
+        operation_id: String,
+        offset: u64,
+    },
+    HubPushApply {
+        operation_id: String,
+    },
+    HubPushInspect {
+        operation_id: String,
+    },
+    HubPushClose {
+        operation_id: String,
+    },
 }
 
 /// Each read is one exact operation-credential-bound RPC. This is intentionally
@@ -445,6 +484,57 @@ pub enum RepositoryReadCommand {
         path: String,
         offset: u64,
     },
+    References {
+        namespace: RefNamespace,
+        after: Option<String>,
+        expected: Option<String>,
+    },
+    ProgramBundle {
+        commit: String,
+        offset: u64,
+        expected: Option<String>,
+    },
+    Pulls {
+        repository: String,
+        after: u64,
+        limit: u16,
+    },
+    Pull {
+        repository: String,
+        number: u64,
+    },
+    Author {
+        commit: String,
+        public_key: Option<RepositoryAuthorPublicKey>,
+    },
+    CollaborationBundle {
+        repository: String,
+        offset: u64,
+        expected: Option<String>,
+    },
+    PullEvents {
+        repository: String,
+        number: u64,
+        revision: u64,
+        after: u64,
+        limit: u16,
+    },
+    MergePreview {
+        repository: String,
+        number: u64,
+        revision: u64,
+        head: String,
+        base: String,
+    },
+    CollaborationEvidence {
+        repository: String,
+        offset: u64,
+        expected: Option<String>,
+        evidence: RepositoryReadPayload,
+    },
+    PushProtection {
+        reference: String,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -452,6 +542,107 @@ pub struct RepositoryReadEntry {
     pub path: String,
     pub oid: String,
     pub size: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryReadReference {
+    pub name: String,
+    pub oid: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryReadPayload {
+    pub sha256: String,
+    pub bytes: u64,
+}
+pub type RepositoryAuthorPublicKey = RepositoryReadPayload;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorKeyInfoRequest {
+    pub version: u32,
+    pub format: crate::repository::SignatureFormat,
+    pub public_base64: String,
+}
+impl AuthorKeyInfoRequest {
+    pub fn public_bytes(&self) -> Result<Vec<u8>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if self.version != 1 || self.public_base64.len() > 1_398_104 {
+            return Err("invalid author key request".into());
+        }
+        let public = STANDARD
+            .decode(&self.public_base64)
+            .map_err(|_| "invalid author key encoding")?;
+        if public.is_empty()
+            || public.len() > AUTHOR_PUBLIC_KEY_BYTES
+            || STANDARD.encode(&public) != self.public_base64
+        {
+            return Err("invalid author key bounds or encoding".into());
+        }
+        Ok(public)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        self.public_bytes().map(|_| ())
+    }
+    pub fn validate_reply(&self, reply: &crate::repository::AuthorKeyInfo) -> Result<(), String> {
+        reply.validate()?;
+        if self.format != reply.format
+            || crate::repository::author_key_info(self.format, &self.public_bytes()?)? != *reply
+        {
+            return Err("author key result does not match request".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryPullSummary {
+    pub number: u64,
+    pub revision: u64,
+    pub source_branch: String,
+    pub base_branch: String,
+    pub author: String,
+    pub title: String,
+    pub state: crate::pull::PullState,
+    pub base: String,
+    pub head: String,
+    pub source_repository: String,
+}
+impl RepositoryPullSummary {
+    pub(crate) fn from_record(record: crate::pull::PullRecord) -> Self {
+        Self {
+            number: record.number,
+            revision: record.version,
+            source_branch: record.source_branch,
+            base_branch: record.base_branch,
+            author: record.author,
+            title: record.title,
+            state: record.state,
+            base: record.base,
+            head: record.head,
+            source_repository: record.source_repository,
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        if self.number == 0
+            || self.number > NODE_SAFE_INTEGER_MAX
+            || self.revision == 0
+            || self.revision > NODE_SAFE_INTEGER_MAX
+            || self.author.is_empty()
+            || self.author.len() > 128
+            || self.author.contains('\0')
+            || self.title.trim().is_empty()
+            || self.title.len() > 256
+            || self.title.contains('\0')
+        {
+            return Err("invalid pull summary".into());
+        }
+        crate::repository::validate_ref_name(&self.source_branch)?;
+        crate::repository::validate_ref_name(&self.base_branch)?;
+        repository_name(&self.source_repository)?;
+        crate::binary::oid(&self.base)?;
+        crate::binary::oid(&self.head)?;
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -473,6 +664,79 @@ pub enum RepositoryReadReply {
         offset: u64,
         bytes: Vec<u8>,
     },
+    References {
+        version: u32,
+        branch: String,
+        generation: String,
+        items: Vec<RepositoryReadReference>,
+        next: Option<String>,
+    },
+    ProgramBundle {
+        version: u32,
+        commit: String,
+        sha256: String,
+        size: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    Pulls {
+        version: u32,
+        repository: String,
+        items: Vec<RepositoryPullSummary>,
+        next: Option<u64>,
+    },
+    Pull {
+        version: u32,
+        repository: String,
+        item: RepositoryPullSummary,
+        body: String,
+    },
+    Author {
+        result: crate::repository::AuthorVerification,
+    },
+    CollaborationBundle {
+        version: u32,
+        repository: String,
+        sha256: String,
+        size: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    PullEvents {
+        version: u32,
+        repository: String,
+        number: u64,
+        revision: u64,
+        items: Vec<RepositoryPullEvent>,
+        next: Option<u64>,
+    },
+    MergePreview {
+        version: u32,
+        repository: String,
+        number: u64,
+        revision: u64,
+        head: String,
+        base: String,
+        fast_forward: bool,
+        target_changed: bool,
+        conflicts: Vec<String>,
+    },
+    PushProtection {
+        version: u32,
+        repository: String,
+        reference: String,
+        protected: bool,
+    },
+}
+fn validate_read_reference(name: &str, namespace: RefNamespace) -> Result<(), String> {
+    let prefix = match namespace {
+        RefNamespace::Branch => "refs/heads/",
+        RefNamespace::Tag => "refs/tags/",
+    };
+    let short = name
+        .strip_prefix(prefix)
+        .ok_or("invalid reference namespace")?;
+    crate::repository::validate_ref_name(short)
 }
 impl RepositoryReadRequest {
     pub fn validate(&self) -> Result<(), String> {
@@ -480,6 +744,110 @@ impl RepositoryReadRequest {
             return Err("invalid repository read version".into());
         }
         match &self.command {
+            RepositoryReadCommand::PushProtection { reference } => {
+                validate_read_reference(reference, RefNamespace::Branch)?
+            }
+            RepositoryReadCommand::Author { commit, public_key } => {
+                crate::binary::oid(commit)?;
+                if let Some(public_key) = public_key {
+                    crate::binary::oid(&public_key.sha256)?;
+                    if public_key.bytes == 0 || public_key.bytes > AUTHOR_PUBLIC_KEY_BYTES as u64 {
+                        return Err("invalid author public key extent".into());
+                    }
+                }
+            }
+            RepositoryReadCommand::Pulls {
+                repository,
+                after,
+                limit,
+            } => {
+                repository_name(repository)?;
+                if *after > NODE_SAFE_INTEGER_MAX || !(1..=100).contains(limit) {
+                    return Err("invalid pull page request".into());
+                }
+            }
+            RepositoryReadCommand::Pull { repository, number } => {
+                repository_name(repository)?;
+                if *number == 0 || *number > NODE_SAFE_INTEGER_MAX {
+                    return Err("invalid pull request number".into());
+                }
+            }
+            RepositoryReadCommand::MergePreview {
+                repository,
+                number,
+                revision,
+                head,
+                base,
+            } => {
+                repository_name(repository)?;
+                crate::binary::oid(head)?;
+                crate::binary::oid(base)?;
+                if *number == 0
+                    || *revision == 0
+                    || *number > NODE_SAFE_INTEGER_MAX
+                    || *revision > NODE_SAFE_INTEGER_MAX
+                {
+                    return Err("invalid preview identity".into());
+                }
+            }
+            RepositoryReadCommand::PullEvents {
+                repository,
+                number,
+                revision,
+                after,
+                limit,
+            } => {
+                repository_name(repository)?;
+                if *number == 0
+                    || *number > NODE_SAFE_INTEGER_MAX
+                    || *revision == 0
+                    || *revision > NODE_SAFE_INTEGER_MAX
+                    || *after > 4096
+                    || !(1..=16).contains(limit)
+                {
+                    return Err("invalid pull event page request".into());
+                }
+            }
+            RepositoryReadCommand::ProgramBundle {
+                commit,
+                offset,
+                expected,
+            } => {
+                crate::binary::oid(commit)?;
+                if *offset >= 256 * 1024 * 1024 || (*offset == 0) != expected.is_none() {
+                    return Err("invalid bundle cursor".into());
+                }
+                if let Some(id) = expected {
+                    crate::binary::oid(id)?;
+                }
+            }
+            RepositoryReadCommand::CollaborationBundle {
+                repository,
+                offset,
+                expected,
+            }
+            | RepositoryReadCommand::CollaborationEvidence {
+                repository,
+                offset,
+                expected,
+                ..
+            } => {
+                repository_name(repository)?;
+                if let RepositoryReadCommand::CollaborationEvidence { evidence, .. } = &self.command
+                {
+                    crate::binary::oid(&evidence.sha256)?;
+                    if evidence.bytes == 0 || evidence.bytes > REPOSITORY_READ_PAYLOAD_BYTES as u64
+                    {
+                        return Err("invalid archive evidence extent".into());
+                    }
+                }
+                if *offset >= 256 * 1024 * 1024 || (*offset == 0) != expected.is_none() {
+                    return Err("invalid archive cursor".into());
+                }
+                if let Some(id) = expected {
+                    crate::binary::oid(id)?;
+                }
+            }
             RepositoryReadCommand::Snapshot { commit } => {
                 if let Some(id) = commit {
                     crate::binary::oid(id)?;
@@ -496,14 +864,275 @@ impl RepositoryReadRequest {
                     return Err("read offset exceeds bound".into());
                 }
             }
+            RepositoryReadCommand::References {
+                namespace,
+                after,
+                expected,
+            } => {
+                if after.is_some() != expected.is_some() {
+                    return Err("reference cursor requires its generation".into());
+                }
+                if let Some(after) = after {
+                    validate_read_reference(after, *namespace)?;
+                }
+                if let Some(expected) = expected {
+                    crate::binary::oid(expected)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn validate_payload(&self, payload: &[u8]) -> Result<(), String> {
+        use sha2::Digest;
+        self.validate()?;
+        match &self.command {
+            RepositoryReadCommand::Author {
+                public_key: Some(key),
+                ..
+            }
+            | RepositoryReadCommand::CollaborationEvidence { evidence: key, .. } => {
+                if payload.len() as u64 != key.bytes
+                    || format!("{:x}", sha2::Sha256::digest(payload)) != key.sha256
+                {
+                    return Err("payload does not match the repository read request".into());
+                }
+            }
+            _ if !payload.is_empty() => return Err("repository read requires empty payload".into()),
+            _ => (),
         }
         Ok(())
     }
 }
 impl RepositoryReadReply {
+    pub fn validate_for_repository(
+        &self,
+        request: &RepositoryReadRequest,
+        repository: &str,
+    ) -> Result<(), String> {
+        repository_name(repository)?;
+        self.validate_for(request)?;
+        if let Self::PushProtection {
+            repository: actual, ..
+        } = self
+        {
+            if actual != repository {
+                return Err("push protection repository scope mismatch".into());
+            }
+        }
+        Ok(())
+    }
     pub fn validate_for(&self, request: &RepositoryReadRequest) -> Result<(), String> {
         request.validate()?;
         match (&request.command, self) {
+            (
+                RepositoryReadCommand::PushProtection { reference: wanted },
+                Self::PushProtection {
+                    version,
+                    repository,
+                    reference,
+                    ..
+                },
+            ) => {
+                repository_name(repository)?;
+                if *version != 1 || wanted != reference {
+                    return Err("push protection response scope mismatch".into());
+                }
+            }
+            (
+                RepositoryReadCommand::MergePreview {
+                    repository: r,
+                    number: n,
+                    revision: v,
+                    head: h,
+                    base: b,
+                },
+                Self::MergePreview {
+                    version,
+                    repository,
+                    number,
+                    revision,
+                    head,
+                    base,
+                    conflicts,
+                    ..
+                },
+            ) => {
+                if *version != 1
+                    || (r, n, v, h, b) != (repository, number, revision, head, base)
+                    || conflicts.len() > 4096
+                {
+                    return Err("merge preview scope mismatch".into());
+                }
+                for path in conflicts {
+                    if !path.is_empty() {
+                        crate::repository::validate_tree_path(path)?;
+                    }
+                }
+            }
+            (RepositoryReadCommand::Author { commit, .. }, Self::Author { result }) => {
+                result.validate_for(commit)?
+            }
+            (
+                RepositoryReadCommand::Pulls {
+                    repository: wanted,
+                    after,
+                    limit,
+                },
+                Self::Pulls {
+                    version,
+                    repository,
+                    items,
+                    next,
+                },
+            ) => {
+                if *version != 1 || wanted != repository || items.len() > usize::from(*limit) {
+                    return Err("invalid pull page".into());
+                }
+                let mut previous = *after;
+                for item in items {
+                    item.validate()?;
+                    if &item.source_repository == wanted && item.source_branch == item.base_branch {
+                        return Err("same-repository pull branches must differ".into());
+                    }
+                    if item.number <= previous {
+                        return Err("pull page is not strictly ordered".into());
+                    }
+                    previous = item.number;
+                }
+                if let Some(cursor) = next {
+                    if items.len() != usize::from(*limit)
+                        || items.last().map(|item| item.number) != Some(*cursor)
+                    {
+                        return Err("invalid pull page cursor".into());
+                    }
+                }
+            }
+            (
+                RepositoryReadCommand::Pull {
+                    repository: wanted,
+                    number,
+                },
+                Self::Pull {
+                    version,
+                    repository,
+                    item,
+                    body,
+                },
+            ) => {
+                if *version != 1
+                    || wanted != repository
+                    || *number != item.number
+                    || body.len() > 65_536
+                    || body.contains('\0')
+                {
+                    return Err("invalid pull detail".into());
+                }
+                item.validate()?;
+                if &item.source_repository == wanted && item.source_branch == item.base_branch {
+                    return Err("same-repository pull branches must differ".into());
+                }
+            }
+            (
+                RepositoryReadCommand::PullEvents {
+                    repository: wanted,
+                    number: wanted_number,
+                    revision: wanted_revision,
+                    after,
+                    limit,
+                },
+                Self::PullEvents {
+                    version,
+                    repository,
+                    number,
+                    revision,
+                    items,
+                    next,
+                },
+            ) => {
+                if *version != 1
+                    || wanted != repository
+                    || wanted_number != number
+                    || wanted_revision != revision
+                    || items.len() > usize::from(*limit)
+                {
+                    return Err("invalid pull event page scope".into());
+                }
+                let mut previous = *after;
+                for item in items {
+                    item.validate()?;
+                    if item.position <= previous {
+                        return Err("pull events are not strictly ordered".into());
+                    }
+                    previous = item.position;
+                }
+                if let Some(cursor) = next {
+                    if items.len() != usize::from(*limit)
+                        || items.last().map(|item| item.position) != Some(*cursor)
+                    {
+                        return Err("invalid pull event cursor".into());
+                    }
+                }
+            }
+            (
+                RepositoryReadCommand::ProgramBundle {
+                    commit: wanted,
+                    offset: start,
+                    expected,
+                },
+                Self::ProgramBundle {
+                    version,
+                    commit,
+                    sha256,
+                    size,
+                    offset,
+                    bytes,
+                },
+            ) => {
+                if *version != 1
+                    || wanted != commit
+                    || start != offset
+                    || *offset >= *size
+                    || *size > 256 * 1024 * 1024
+                    || expected.as_ref().is_some_and(|id| id != sha256)
+                    || (*size - *offset).min(TRANSFER_CHUNK as u64) != bytes.len() as u64
+                {
+                    return Err("invalid program bundle slice".into());
+                }
+                crate::binary::oid(sha256)?;
+            }
+            (
+                RepositoryReadCommand::CollaborationBundle {
+                    repository: wanted,
+                    offset: start,
+                    expected,
+                }
+                | RepositoryReadCommand::CollaborationEvidence {
+                    repository: wanted,
+                    offset: start,
+                    expected,
+                    ..
+                },
+                Self::CollaborationBundle {
+                    version,
+                    repository,
+                    sha256,
+                    size,
+                    offset,
+                    bytes,
+                },
+            ) => {
+                if *version != 1
+                    || wanted != repository
+                    || start != offset
+                    || *offset >= *size
+                    || *size > 256 * 1024 * 1024
+                    || expected.as_ref().is_some_and(|id| id != sha256)
+                    || (*size - *offset).min(TRANSFER_CHUNK as u64) != bytes.len() as u64
+                {
+                    return Err("invalid collaboration archive slice".into());
+                }
+                crate::binary::oid(sha256)?;
+            }
             (
                 RepositoryReadCommand::Snapshot { commit: wanted },
                 Self::Snapshot {
@@ -572,6 +1201,43 @@ impl RepositoryReadReply {
                 }
                 crate::binary::oid(oid)?;
                 crate::binary::oid(sha256)?;
+            }
+            (
+                RepositoryReadCommand::References {
+                    namespace,
+                    after,
+                    expected,
+                },
+                Self::References {
+                    version,
+                    branch,
+                    generation,
+                    items,
+                    next,
+                },
+            ) => {
+                if *version != 1
+                    || items.len() > 256
+                    || expected.as_ref().is_some_and(|value| value != generation)
+                {
+                    return Err("invalid reference page".into());
+                }
+                crate::repository::validate_ref_name(branch)?;
+                crate::binary::oid(generation)?;
+                let mut previous = after.as_deref();
+                for item in items {
+                    validate_read_reference(&item.name, *namespace)?;
+                    crate::binary::oid(&item.oid)?;
+                    if previous.is_some_and(|value| value >= item.name.as_str()) {
+                        return Err("reference page is not strictly ordered".into());
+                    }
+                    previous = Some(&item.name);
+                }
+                if let Some(next) = next {
+                    if items.len() != 256 || items.last().map(|item| &item.name) != Some(next) {
+                        return Err("invalid reference page cursor".into());
+                    }
+                }
             }
             _ => return Err("repository read response does not match request".into()),
         }
@@ -1325,6 +1991,128 @@ impl RetentionReply {
     }
 }
 
+pub const ANALYSIS_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const ANALYSIS_PATCH_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisFile {
+    pub sha256: String,
+    pub bytes: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisPair {
+    pub version: u32,
+    pub base: AnalysisFile,
+    pub target: AnalysisFile,
+}
+impl AnalysisPair {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err("invalid analysis version".into());
+        }
+        for file in [&self.base, &self.target] {
+            crate::binary::oid(&file.sha256)?;
+            if file.bytes > ANALYSIS_FILE_BYTES {
+                return Err("analysis file exceeds limit".into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisSemanticSummary {
+    pub types_added: u64,
+    pub types_removed: u64,
+    pub imports_added: u64,
+    pub imports_removed: u64,
+    pub exports_added: u64,
+    pub exports_removed: u64,
+    pub functions_added: u64,
+    pub functions_removed: u64,
+    pub functions_changed: u64,
+    pub operator_replacements: u64,
+    pub operator_insertions: u64,
+    pub operator_deletions: u64,
+    pub control_region_moves: u64,
+    pub similarity_search_complete: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisDiffReply {
+    pub version: u32,
+    pub pair: AnalysisPair,
+    pub changed: bool,
+    pub edit_count: u64,
+    pub exact_minimal: bool,
+    #[serde(deserialize_with = "present_option")]
+    pub semantic: Option<AnalysisSemanticSummary>,
+}
+impl AnalysisDiffReply {
+    pub fn validate_for(&self, pair: &AnalysisPair) -> Result<(), String> {
+        pair.validate()?;
+        if self.version != 1
+            || &self.pair != pair
+            || self.edit_count > NODE_SAFE_INTEGER_MAX
+            || (!self.changed && (pair.base != pair.target || self.edit_count != 0))
+        {
+            return Err("analysis diff does not match the inputs".into());
+        }
+        if let Some(s) = &self.semantic {
+            if [
+                s.types_added,
+                s.types_removed,
+                s.imports_added,
+                s.imports_removed,
+                s.exports_added,
+                s.exports_removed,
+                s.functions_added,
+                s.functions_removed,
+                s.functions_changed,
+                s.operator_replacements,
+                s.operator_insertions,
+                s.operator_deletions,
+                s.control_region_moves,
+            ]
+            .iter()
+            .any(|v| *v > NODE_SAFE_INTEGER_MAX)
+            {
+                return Err("analysis count exceeds safe range".into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisPatchReply {
+    pub version: u32,
+    pub pair: AnalysisPair,
+    pub format: String,
+    pub patch: AnalysisFile,
+    pub restored_sha256: String,
+    pub edit_count: u64,
+}
+impl AnalysisPatchReply {
+    pub fn validate_for(&self, pair: &AnalysisPair) -> Result<(), String> {
+        pair.validate()?;
+        crate::binary::oid(&self.patch.sha256)?;
+        if self.version != 1
+            || &self.pair != pair
+            || self.format != "wasm-git-byte-patch-binary-v1"
+            || self.patch.bytes == 0
+            || self.patch.bytes > ANALYSIS_PATCH_BYTES
+            || self.restored_sha256 != pair.target.sha256
+            || self.edit_count > NODE_SAFE_INTEGER_MAX
+        {
+            return Err("analysis patch does not match the inputs".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationCapabilities {
@@ -1602,6 +2390,29 @@ pub enum IntegrationValidation {
         process_exit: i32,
         response: CommandEnvelope<RepositoryReadReply>,
     },
+    AnalysisDiffCliReply {
+        request: AnalysisPair,
+        process_exit: i32,
+        response: CommandEnvelope<AnalysisDiffReply>,
+    },
+    AnalysisPatchCliReply {
+        request: AnalysisPair,
+        process_exit: i32,
+        response: CommandEnvelope<AnalysisPatchReply>,
+    },
+    AuthorKeyInfoRequest {
+        request: AuthorKeyInfoRequest,
+    },
+    AuthorKeyInfoCliReply {
+        request: AuthorKeyInfoRequest,
+        process_exit: i32,
+        response: CommandEnvelope<crate::repository::AuthorKeyInfo>,
+    },
+    PullMutationCliReply {
+        original: OperationCredentialRequest,
+        process_exit: i32,
+        response: CommandEnvelope<PullMutationStatus>,
+    },
     ChunkIdentity {
         chunk: ScopedChunkIdentity,
     },
@@ -1753,6 +2564,32 @@ pub enum IntegrationValidation {
         process_exit: i32,
         response: CommandEnvelope<CapacityQueryReply>,
     },
+    RepositoryCreateRequest {
+        request: RepositoryCreateRequest,
+    },
+    RepositoryCreateCliReply {
+        request: RepositoryCreateRequest,
+        process_exit: i32,
+        response: CommandEnvelope<RepositoryCreateReply>,
+    },
+    RepositoryCreateQueryCliReply {
+        request: RepositoryCreateRequest,
+        process_exit: i32,
+        response: CommandEnvelope<RepositoryCreateReply>,
+    },
+    HostingRequest {
+        request: HostingRequest,
+    },
+    HostingCliReply {
+        request: HostingRequest,
+        process_exit: i32,
+        response: CommandEnvelope<HostingReply>,
+    },
+    HostingQueryCliReply {
+        request: HostingRequest,
+        process_exit: i32,
+        response: CommandEnvelope<HostingReply>,
+    },
 }
 
 impl IntegrationValidation {
@@ -1767,6 +2604,51 @@ impl IntegrationValidation {
                 request.validate()?;
                 if let Some(reply) = response.validate_for("repository-read-rpc", *process_exit)? {
                     reply.validate_for(request)?;
+                }
+                Ok(())
+            }
+            Self::AnalysisDiffCliReply {
+                request,
+                process_exit,
+                response,
+            } => {
+                request.validate()?;
+                if let Some(reply) = response.validate_for("analysis-diff", *process_exit)? {
+                    reply.validate_for(request)?;
+                }
+                Ok(())
+            }
+            Self::AnalysisPatchCliReply {
+                request,
+                process_exit,
+                response,
+            } => {
+                request.validate()?;
+                if let Some(reply) = response.validate_for("analysis-patch", *process_exit)? {
+                    reply.validate_for(request)?;
+                }
+                Ok(())
+            }
+            Self::AuthorKeyInfoRequest { request } => request.validate(),
+            Self::AuthorKeyInfoCliReply {
+                request,
+                process_exit,
+                response,
+            } => {
+                request.validate()?;
+                if let Some(reply) = response.validate_for("author-key-info", *process_exit)? {
+                    request.validate_reply(reply)?;
+                }
+                Ok(())
+            }
+            Self::PullMutationCliReply {
+                original,
+                process_exit,
+                response,
+            } => {
+                original.validate()?;
+                if let Some(reply) = response.validate_for("pull-mutation-rpc", *process_exit)? {
+                    reply.validate_scope(original)?;
                 }
                 Ok(())
             }
@@ -1806,6 +2688,50 @@ impl IntegrationValidation {
                 Ok(())
             }
             Self::CapacityQueryRequest { request } => request.validate(),
+            Self::RepositoryCreateRequest { request } => request.validate(),
+            Self::HostingRequest { request } => request.validate(),
+            Self::HostingCliReply {
+                request,
+                process_exit,
+                response,
+            }
+            | Self::HostingQueryCliReply {
+                request,
+                process_exit,
+                response,
+            } => {
+                request.validate()?;
+                let command = if matches!(self, Self::HostingCliReply { .. }) {
+                    "repository-manage"
+                } else {
+                    "repository-manage-query"
+                };
+                if let Some(reply) = response.validate_for(command, *process_exit)? {
+                    reply.validate_for(request)?;
+                }
+                Ok(())
+            }
+            Self::RepositoryCreateCliReply {
+                request,
+                process_exit,
+                response,
+            }
+            | Self::RepositoryCreateQueryCliReply {
+                request,
+                process_exit,
+                response,
+            } => {
+                request.validate()?;
+                let command = if matches!(self, Self::RepositoryCreateCliReply { .. }) {
+                    "repository-create"
+                } else {
+                    "repository-create-query"
+                };
+                if let Some(reply) = response.validate_for(command, *process_exit)? {
+                    reply.validate_for(request)?;
+                }
+                Ok(())
+            }
             Self::CapacityQueryCliReply {
                 request,
                 process_exit,
@@ -2310,6 +3236,63 @@ pub fn read_complete_packet<T: DeserializeOwned + Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_reference_page_validation_binds_scope_order_and_cursor() {
+        let request = RepositoryReadRequest {
+            version: 1,
+            command: RepositoryReadCommand::References {
+                namespace: RefNamespace::Branch,
+                after: None,
+                expected: None,
+            },
+        };
+        let page = RepositoryReadReply::References {
+            version: 1,
+            branch: "main".into(),
+            generation: "a".repeat(64),
+            items: vec![
+                RepositoryReadReference {
+                    name: "refs/heads/main".into(),
+                    oid: "b".repeat(64),
+                },
+                RepositoryReadReference {
+                    name: "refs/heads/topic".into(),
+                    oid: "c".repeat(64),
+                },
+            ],
+            next: None,
+        };
+        page.validate_for(&request).unwrap();
+        let wrong_namespace = RepositoryReadRequest {
+            version: 1,
+            command: RepositoryReadCommand::References {
+                namespace: RefNamespace::Tag,
+                after: None,
+                expected: None,
+            },
+        };
+        assert!(page.validate_for(&wrong_namespace).is_err());
+        let mut bad = page.clone();
+        if let RepositoryReadReply::References { items, .. } = &mut bad {
+            items.swap(0, 1);
+        }
+        assert!(bad.validate_for(&request).is_err());
+        let mut bad = page.clone();
+        if let RepositoryReadReply::References { next, .. } = &mut bad {
+            *next = Some("refs/heads/topic".into());
+        }
+        assert!(bad.validate_for(&request).is_err());
+        let stale = RepositoryReadRequest {
+            version: 1,
+            command: RepositoryReadCommand::References {
+                namespace: RefNamespace::Branch,
+                after: Some("refs/heads/earlier".into()),
+                expected: Some("d".repeat(64)),
+            },
+        };
+        assert!(page.validate_for(&stale).is_err());
+    }
 
     #[test]
     fn policy_migration_receipts_bind_the_exact_source_and_preserve_empty_policy_state() {

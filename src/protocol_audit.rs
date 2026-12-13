@@ -71,6 +71,7 @@ pub enum AuditObservationScope {
     Chunk,
     UploadSession,
     Retention,
+    Pull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

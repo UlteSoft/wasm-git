@@ -1,6 +1,6 @@
 //! Durable release references. All transitions and maintenance consult this
 //! file under the repository writer lock, including close-before-prepare.
-use super::record_store::{self, Bucket, RecordStore, Seed};
+use super::record_store::{self, Bucket, RecordStore, RecordView, Seed};
 use super::*;
 use crate::protocol::{
     RetainedFile, RetentionCommand, RetentionRecord, RetentionReply, RetentionState,
@@ -97,57 +97,59 @@ fn compare_retention_records(
 
 impl Repository {
     fn retention_store(&self) -> RepositoryResult<RecordStore<'_>> {
-        RecordStore::open(self, "release-retentions", |bytes| {
-            let Some(bytes) = bytes else {
-                return Ok(Vec::new());
-            };
-            let state = match crate::binary::decode::<Retentions>(bytes) {
-                Ok(state) if state.version == crate::protocol::RETENTION_VERSION => state,
-                _ => {
-                    let legacy: LegacyRetentions = crate::binary::decode(bytes)?;
-                    if legacy.version != 1 {
-                        return Err("invalid release retention store version".into());
-                    }
-                    let mut records = BTreeMap::new();
-                    for (id, record) in legacy.records {
-                        if record.version != 1 {
-                            return Err("invalid legacy release retention record".into());
-                        }
-                        records.insert(
-                            id,
-                            RetentionRecord {
-                                version: crate::protocol::RETENTION_VERSION,
-                                operation: record.operation,
-                                actor: record.actor,
-                                state: record.state,
-                                repository: None,
-                                commit: record.commit,
-                                files: record.files,
-                            },
-                        );
-                    }
-                    Retentions {
-                        version: crate::protocol::RETENTION_VERSION,
-                        records,
-                    }
+        RecordStore::open(self, "release-retentions", Self::retention_seeds)
+    }
+
+    fn retention_seeds(bytes: Option<&[u8]>) -> RepositoryResult<Vec<Seed>> {
+        let Some(bytes) = bytes else {
+            return Ok(Vec::new());
+        };
+        let state = match crate::binary::decode::<Retentions>(bytes) {
+            Ok(state) if state.version == crate::protocol::RETENTION_VERSION => state,
+            _ => {
+                let legacy: LegacyRetentions = crate::binary::decode(bytes)?;
+                if legacy.version != 1 {
+                    return Err("invalid release retention store version".into());
                 }
-            };
-            if state.records.len() > MAX_RECORDS {
-                return Err("invalid release retention store version or size".into());
+                let mut records = BTreeMap::new();
+                for (id, record) in legacy.records {
+                    if record.version != 1 {
+                        return Err("invalid legacy release retention record".into());
+                    }
+                    records.insert(
+                        id,
+                        RetentionRecord {
+                            version: crate::protocol::RETENTION_VERSION,
+                            operation: record.operation,
+                            actor: record.actor,
+                            state: record.state,
+                            repository: None,
+                            commit: record.commit,
+                            files: record.files,
+                        },
+                    );
+                }
+                Retentions {
+                    version: crate::protocol::RETENTION_VERSION,
+                    records,
+                }
             }
-            let mut seeds = Vec::with_capacity(state.records.len());
-            for (id, record) in state.records {
-                let bucket = retention_bucket(&record.state);
-                let payload = crate::binary::encode(&record)?;
-                validate_retention_record(&id, bucket, &payload)?;
-                seeds.push(Seed {
-                    id,
-                    bucket,
-                    payload,
-                });
-            }
-            Ok(seeds)
-        })
+        };
+        if state.records.len() > MAX_RECORDS {
+            return Err("invalid release retention store version or size".into());
+        }
+        let mut seeds = Vec::with_capacity(state.records.len());
+        for (id, record) in state.records {
+            let bucket = retention_bucket(&record.state);
+            let payload = crate::binary::encode(&record)?;
+            validate_retention_record(&id, bucket, &payload)?;
+            seeds.push(Seed {
+                id,
+                bucket,
+                payload,
+            });
+        }
+        Ok(seeds)
     }
 
     fn retention_record(&self, id: &str) -> RepositoryResult<Option<RetentionRecord>> {
@@ -195,22 +197,52 @@ impl Repository {
     }
 
     // These helpers are called with the writer lock already held.
-    pub(super) fn release_retention_roots(&self) -> RepositoryResult<Vec<String>> {
+    #[cfg(feature = "server")]
+    pub(crate) fn can_retire_hosted_repository(&self) -> RepositoryResult<bool> {
+        let _writer = self.lock()?;
         let store = self.retention_store()?;
-        let mut roots = Vec::new();
+        let mut retained = false;
         for bucket in [Bucket::Active, Bucket::Pinned] {
             store.for_each(
                 bucket,
                 validate_retention_record,
                 compare_retention_records,
-                |_, bytes| {
-                    let record: RetentionRecord = crate::binary::decode(bytes)?;
-                    if let Some(commit) = record.commit {
-                        roots.push(commit);
-                    }
+                |_, _| {
+                    retained = true;
                     Ok(())
                 },
             )?;
+        }
+        Ok(!retained && !self.pending_pull_merge()?)
+    }
+    pub(super) fn release_retention_roots(&self, recover: bool) -> RepositoryResult<Vec<String>> {
+        let mut roots = Vec::new();
+        let mut visit = |_: &str, bytes: &[u8]| {
+            let record: RetentionRecord = crate::binary::decode(bytes)?;
+            if let Some(commit) = record.commit {
+                roots.push(commit);
+            }
+            Ok(())
+        };
+        match RecordStore::view(self, "release-retentions", Self::retention_seeds, recover)? {
+            RecordView::Current(store) => {
+                for bucket in [Bucket::Active, Bucket::Pinned] {
+                    store.scan(
+                        bucket,
+                        validate_retention_record,
+                        compare_retention_records,
+                        recover,
+                        &mut visit,
+                    )?;
+                }
+            }
+            RecordView::Legacy(seeds) => {
+                for seed in seeds {
+                    if matches!(seed.bucket, Bucket::Active | Bucket::Pinned) {
+                        visit(&seed.id, &seed.payload)?;
+                    }
+                }
+            }
         }
         Ok(roots)
     }
@@ -825,6 +857,21 @@ mod tests {
             &crate::binary::encode(&legacy).unwrap(),
         )
         .unwrap();
+        {
+            let _writer = repo.lock().unwrap();
+            assert_eq!(
+                repo.release_retention_roots(false).unwrap(),
+                vec![commit.clone()]
+            );
+            assert!(!repo
+                .common_metadata
+                .join("release-retentions-records")
+                .exists());
+            assert_eq!(
+                std::fs::read(repo.common_metadata.join("release-retentions.bin")).unwrap(),
+                crate::binary::encode(&legacy).unwrap()
+            );
+        }
         let query = repo
             .release_retention(
                 "project",
@@ -988,7 +1035,7 @@ mod tests {
         let reopened = Repository::open(&temp.0).unwrap();
         let _writer = reopened.lock().unwrap();
         assert!(reopened
-            .release_retention_roots()
+            .release_retention_roots(true)
             .unwrap()
             .contains(&commit));
         assert_eq!(

@@ -32,15 +32,25 @@ mod partial_storage;
 #[path = "repository_pool.rs"]
 mod pool_storage;
 pub use pool_storage::PoolConfig;
+#[path = "repository_pull_operations.rs"]
+mod pull_operations;
 #[path = "repository_pulls.rs"]
 mod pulls;
+#[path = "repository_shared_pulls.rs"]
+mod shared_pulls;
+pub(crate) use pull_operations::PullOperationScope;
+pub(crate) use pulls::{PullEditTarget, PullRefresh};
+pub(crate) use shared_pulls::captured_for_target;
 #[path = "repository_signing.rs"]
 mod signing_storage;
 pub use partial_storage::{CloneFilter, PromiseSource, SelectOptions};
 pub(crate) use signing_storage::author as validate_author_identity;
 pub use signing_storage::cli as signing_cli;
 pub(crate) use signing_storage::cli_formatted as signing_cli_formatted;
-pub use signing_storage::{AuthorSignature, SignatureFormat, SigningIdentity};
+pub use signing_storage::{
+    author_key_info, AuthorKeyInfo, AuthorSignature, AuthorSignatureInfo, AuthorVerification,
+    AuthorVerificationReason, AuthorVerificationStatus, SignatureFormat, SigningIdentity,
+};
 #[path = "repository_notes.rs"]
 mod notes_storage;
 #[path = "repository_pack.rs"]
@@ -3243,6 +3253,25 @@ impl Repository {
             manifest_state(&snapshot.manifest),
             encode_bundle(&snapshot)?,
         ))
+    }
+
+    /// A hosted fork receives the advertised refs and their reachable program objects.
+    #[cfg(feature = "server")]
+    pub(crate) fn published_fork_bundle(&self, generation: &str) -> RepositoryResult<Vec<u8>> {
+        use sha2::Digest;
+        let _lock = self.lock()?;
+        let mut snapshot = self.snapshot()?;
+        if !snapshot.manifest.shallow.is_empty() || !snapshot.manifest.promised.is_empty() {
+            return Err("fork requires complete source history".into());
+        }
+        let state = manifest_state(&snapshot.manifest);
+        if format!("{:x}", sha2::Sha256::digest(crate::binary::encode(&state)?)) != generation {
+            return Err("fork source references changed".into());
+        }
+        let published = reachable_objects(&snapshot.manifest, &snapshot.objects)?;
+        snapshot.objects.retain(|id, _| published.contains(id));
+        snapshot.encoded.retain(|id, _| published.contains(id));
+        encode_bundle(&snapshot)
     }
 
     /// Inspect a complete transfer before trusting its separately advertised state.

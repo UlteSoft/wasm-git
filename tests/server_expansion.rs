@@ -241,7 +241,15 @@ fn relative_trust_paths_and_lock_suffixes_support_signing_and_revocation() {
     assert!(repo
         .verify_author("HEAD", Some(&t.p("trust.lock")))
         .is_err());
-    assert!(!t.p("trust.lock.lock").exists());
+    // Native locks keep a stable inode. The completed update releases its lock.
+    let lock = t.p("trust.lock.lock");
+    assert_eq!(fs::read(&lock).unwrap(), b"WGTLCK\0\x02");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)
+        .unwrap();
+    file.try_lock().unwrap();
 }
 fn large(v: u8) -> Vec<u8> {
     let mut bytes = b"\0asm\x01\0\0\0\0".to_vec();

@@ -552,7 +552,8 @@ fn string_resource_caps_and_unrecognized_limits_flags_stop_before_fake_errors() 
         // 100001 is a legal name length above the pinned string resource cap.
         &[0xa1, 0x8d, 6, 0x80, 0x80, 0x80, 0x80, 0x10],
         &[0, 0, 0x7f, 1, 0xa1, 0x8d, 6, 0x80, 0x80, 0x80, 0x80, 0x10],
-        &[0, 0, 2, 0x10, 0x80, 0x80, 0x80, 0x80, 0x10],
+        // Bits 4 and 5 are now defined by ADM and memtag. Bit 6 remains reserved.
+        &[0, 0, 2, 0x40, 0x80, 0x80, 0x80, 0x80, 0x10],
     ];
     for entry in cases {
         unknown(entry);

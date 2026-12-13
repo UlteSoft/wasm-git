@@ -1206,6 +1206,14 @@ fn audited_credential(
     connection: &Connection,
     operation_id: &str,
 ) -> Result<Option<(OperationCredentialRequest, AuditAttribution)>, String> {
+    Ok(credential_issuance(connection, operation_id)?
+        .map(|(_, original, attribution)| (original, attribution)))
+}
+
+fn credential_issuance(
+    connection: &Connection,
+    operation_id: &str,
+) -> Result<Option<(u64, OperationCredentialRequest, AuditAttribution)>, String> {
     let Some(row) = audit_row_by_key(connection, 2, operation_id)? else {
         return Ok(None);
     };
@@ -1219,7 +1227,39 @@ fn audited_credential(
     let receipt = credential_lookup(connection, operation_id, CredentialIndex::Operation)?
         .ok_or("audit credential receipt is missing")?;
     receipt.validate_request(&original)?;
-    Ok(Some((*original, attribution)))
+    Ok(Some((row.sequence, *original, attribution)))
+}
+
+/// The caller holds the same exclusive root gate as credential issuance.
+pub(super) fn protection_watermark(root: &Path) -> Result<u64, String> {
+    let _process_lock = process_lock()?;
+    let connection = existing(root)?.ok_or("authorization store is not initialized")?;
+    require_audit(&connection)?;
+    audit_high_water(&connection)
+}
+
+pub(super) fn check_issued_after(
+    root: &Path,
+    repository: &str,
+    actor: &str,
+    operation_id: &str,
+    request_sha256: &str,
+    cutoff: u64,
+) -> Result<bool, String> {
+    let _process_lock = process_lock()?;
+    let connection = existing(root)?.ok_or("authorization store is not initialized")?;
+    require_audit(&connection)?;
+    let Some((sequence, original, AuditAttribution::Recorded { .. })) =
+        credential_issuance(&connection, operation_id)?
+    else {
+        return Ok(false);
+    };
+    Ok(sequence > cutoff
+        && original.actor == actor
+        && original.request.repository == repository
+        && matches!(&original.request.operation, Operation::PullMutation { mutation }
+            if matches!(&mutation.command, crate::protocol::PullMutationCommand::Check { .. }))
+        && original.receipt()?.request_sha256 == request_sha256)
 }
 
 fn audited_recovery(
@@ -1419,6 +1459,17 @@ pub(super) fn credential_issue_audited(
     } else if prior.is_some() {
         audit_import_original(&tx, original, operator)?;
     } else {
+        if matches!(&original.request.operation, Operation::PullMutation { mutation }
+            if matches!(&mutation.command, crate::protocol::PullMutationCommand::Check { .. }))
+        {
+            // The exclusive root gate spans both stores. A failure after this
+            // initialization still leaves every pre-upgrade credential stale.
+            super::super::hosting_store::initialize_check_cutoffs(
+                root,
+                &original.request.repository,
+                audit_high_water(&tx)?,
+            )?;
+        }
         let attribution = AuditAttribution::Recorded {
             operator: operator.clone(),
             unix_millis: audit_now()?,
@@ -1612,6 +1663,7 @@ fn audit_validate_scope(
             observation.scope == AuditObservationScope::UploadSession
         }
         Operation::ReleaseRetention { .. } => observation.scope == AuditObservationScope::Retention,
+        Operation::PullMutation { .. } => observation.scope == AuditObservationScope::Pull,
         _ => false,
     };
     if !allowed {
@@ -2194,6 +2246,85 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn legacy_hosted_checks_need_a_new_issuance_before_they_can_pass() {
+        use crate::protocol::{HostingRule, HostingSettings, PullMutation, PullMutationCommand};
+        use crate::pull::{CheckState, MergeMethod};
+        let root = Temp::new();
+        let operator = audit_operator("unix:uid:1000");
+        set_audited(
+            &root.0,
+            &update("f".repeat(64), 0, policy_with_principals()),
+            &operator,
+        )
+        .unwrap();
+        let issue = |index| {
+            let mut request = audit_original(index);
+            request.request.operation = Operation::PullMutation {
+                mutation: PullMutation {
+                    version: 1,
+                    operation_id: request.operation_id.clone(),
+                    command: PullMutationCommand::Check {
+                        number: 1,
+                        revision: 1,
+                        base: "b".repeat(64),
+                        head: "c".repeat(64),
+                        context: "build".into(),
+                        state: CheckState::Success,
+                        description: String::new(),
+                    },
+                },
+            };
+            credential_issue_audited(&root.0, &request, &operator).unwrap()
+        };
+        let old = issue(1);
+        // An existing holder has binary settings but no cutoff table.
+        let db = Connection::open(root.0.join(".wasm-git-hosting.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE repository_settings(repository TEXT PRIMARY KEY, value BLOB NOT NULL)",
+        )
+        .unwrap();
+        let settings = HostingSettings {
+            revision: 1,
+            rules: vec![HostingRule {
+                reference: "refs/heads/release/*".into(),
+                required_reviews: 0,
+                check_issuers: BTreeMap::from([("build".into(), vec!["alice".into()])]),
+                methods: vec![MergeMethod::FastForward],
+            }],
+            ..Default::default()
+        };
+        db.execute(
+            "INSERT INTO repository_settings VALUES('project',?1)",
+            [crate::binary::encode(&settings).unwrap()],
+        )
+        .unwrap();
+        drop(db);
+        let cutoff = |reference| super::super::check_cutoff(&root.0, "project", reference);
+        assert_eq!(cutoff("refs/heads/main").unwrap(), 0);
+        assert!(cutoff("refs/heads/release/v1").is_err());
+        assert_eq!(issue(1), old);
+        assert!(cutoff("refs/heads/release/v1").is_err());
+        let before = protection_watermark(&root.0).unwrap();
+        let fresh = issue(2);
+        issue(3);
+        let boundary = cutoff("refs/heads/release/v1").unwrap();
+        assert_eq!(boundary, before);
+        let accepted = |receipt: &OperationCredentialReceipt| {
+            check_issued_after(
+                &root.0,
+                "project",
+                "alice",
+                &receipt.operation_id,
+                &receipt.request_sha256,
+                boundary,
+            )
+            .unwrap()
+        };
+        assert!(!accepted(&old));
+        assert!(accepted(&fresh));
     }
 
     #[test]

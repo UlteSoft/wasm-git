@@ -248,6 +248,41 @@ pub(super) fn publish(
     options: &[String],
     scope: Option<&crate::repository::ScopedExecution>,
 ) -> Result<(), ReceiveError> {
+    publish_named(
+        settings,
+        name,
+        repo,
+        bytes,
+        updates,
+        options,
+        Publication::Push(scope),
+    )
+}
+pub(super) enum Publication<'a> {
+    Push(Option<&'a crate::repository::ScopedExecution>),
+    Merge {
+        operation: Option<&'a str>,
+        pull: &'a crate::pull::PullRecord,
+        method: crate::pull::MergeMethod,
+    },
+}
+pub(super) fn publish_named(
+    settings: &Settings,
+    name: &str,
+    repo: &Repository,
+    bytes: &[u8],
+    updates: &[RefUpdate],
+    options: &[String],
+    publication: Publication<'_>,
+) -> Result<(), ReceiveError> {
+    let (scope, merge_operation, merge) = match publication {
+        Publication::Push(scope) => (scope, None, None),
+        Publication::Merge {
+            operation,
+            pull,
+            method,
+        } => (None, operation, Some((pull, method))),
+    };
     let transaction = format!(
         "{}-{}-{}",
         crate::platform_fs::process_id(),
@@ -267,6 +302,7 @@ pub(super) fn publish(
         bytes,
         updates,
         scope,
+        merge_operation,
         |bundle| {
             if let Some(path) = &settings.signed_authors {
                 repo.verify_receive_authors(bundle, updates, path)?;
@@ -302,7 +338,12 @@ pub(super) fn publish(
             }
             Ok(())
         },
-        || authorize_updates(settings, name, updates, &vec![None; updates.len()]),
+        || {
+            if let Some((pull, method)) = merge {
+                pulls::approve(settings, name, pull, method)?;
+            }
+            authorize_updates(settings, name, updates, &vec![None; updates.len()])
+        },
     );
     let outcome = match &result {
         Ok(()) => "accepted",
@@ -414,7 +455,7 @@ pub(super) fn publish_selective(
                         settings,
                         name,
                         &Operation::UpdateRef {
-                            namespace: update.namespace.clone(),
+                            namespace: update.namespace,
                             name: update.name.clone(),
                             expected: update.expected.clone(),
                             new: update.new.clone(),

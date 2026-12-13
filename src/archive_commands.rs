@@ -218,7 +218,10 @@ fn header(path: &str, size: usize) -> RepositoryResult<[u8; BLOCK]> {
     Ok(header)
 }
 
-fn archive_bytes(files: &BTreeMap<String, Vec<u8>>, prefix: &str) -> RepositoryResult<Vec<u8>> {
+pub(crate) fn archive_bytes(
+    files: &BTreeMap<String, Vec<u8>>,
+    prefix: &str,
+) -> RepositoryResult<Vec<u8>> {
     let mut headers = Vec::new();
     headers
         .try_reserve_exact(files.len())

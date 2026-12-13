@@ -16,6 +16,10 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[path = "server_admin_identity.rs"]
 mod admin_identity;
+#[path = "server_hosting.rs"]
+mod hosting;
+#[path = "infrastructure/database/hosting.rs"]
+mod hosting_store;
 #[path = "server_policy.rs"]
 mod policy;
 #[path = "server_pulls.rs"]
@@ -24,6 +28,8 @@ mod pulls;
 mod receive;
 #[path = "server_recovery.rs"]
 mod recovery;
+#[path = "server_repository_create.rs"]
+mod repository_create;
 
 #[derive(Clone)]
 struct Settings {
@@ -116,8 +122,64 @@ fn repository_path(settings: &Settings, name: &str) -> Result<PathBuf, String> {
 }
 
 fn repository_path_in(root: &Path, name: &str) -> Result<PathBuf, String> {
+    repository_name(name)?;
+    if hosting_store::current(root, name)?.state == protocol::HostingState::Deleted {
+        return Err("repository is unavailable".into());
+    }
     let parent = repository_parent_in(root, name, false)?;
     real_path(&parent.join(name.rsplit('/').next().unwrap()), true)
+}
+
+fn reference_page(
+    mut state: crate::repository::RepositoryState,
+    after: &Option<String>,
+    expected: &Option<String>,
+    namespace: Option<RefNamespace>,
+) -> Result<protocol::RefPage, String> {
+    let generation = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(crate::binary::encode(&state)?)
+    );
+    if expected.as_ref().is_some_and(|value| value != &generation) {
+        return Err("references changed during pagination; restart advertisement".into());
+    }
+    let mut refs: Vec<_> = state
+        .branches
+        .iter()
+        .map(|(name, id)| (format!("refs/heads/{name}"), id.clone()))
+        .chain(
+            state
+                .tags
+                .iter()
+                .map(|(name, id)| (format!("refs/tags/{name}"), id.clone())),
+        )
+        .collect();
+    refs.sort();
+    refs.retain(|(name, _)| {
+        after.as_ref().is_none_or(|value| name > value)
+            && match namespace {
+                Some(RefNamespace::Branch) => name.starts_with("refs/heads/"),
+                Some(RefNamespace::Tag) => name.starts_with("refs/tags/"),
+                None => true,
+            }
+    });
+    let next = (refs.len() > 256).then(|| refs[255].0.clone());
+    state.branches.clear();
+    state.tags.clear();
+    for (name, id) in refs.into_iter().take(256) {
+        if let Some(name) = name.strip_prefix("refs/heads/") {
+            state.branches.insert(name.into(), id);
+        } else {
+            state
+                .tags
+                .insert(name.strip_prefix("refs/tags/").unwrap().into(), id);
+        }
+    }
+    Ok(protocol::RefPage {
+        generation,
+        state,
+        next,
+    })
 }
 
 fn authorize(
@@ -316,6 +378,19 @@ fn authorize_updates(
     limit.require_current()
 }
 
+fn readable_commit(repository: &Repository, name: &str, commit: &str) -> Result<(), String> {
+    match repository.reachable_object(commit) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if repository.visible_pull_commit(name, commit)? {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
 fn process(
     settings: &Settings,
     request: Request,
@@ -347,6 +422,8 @@ fn process(
         }
     }
     repository_name(&request.repository)?;
+    let scoped_settings = hosting::for_request(settings, &request, payload)?;
+    let settings = scoped_settings.as_ref().unwrap_or(settings);
     authorize(settings, &request.repository, &request.operation, payload)?;
     if let Operation::UploadChunk { chunk } | Operation::QueryChunk { chunk } = &request.operation {
         policy::validate_original_chunk(&settings.root, chunk)?;
@@ -458,6 +535,51 @@ fn process_locked(
         tip: None,
     };
     let bytes = match request.operation {
+        Operation::HubPushBegin { .. }
+        | Operation::HubPushChunk { .. }
+        | Operation::HubPushApply { .. }
+        | Operation::HubPushInspect { .. }
+        | Operation::HubPushClose { .. } => {
+            return Err("Hub SSH push frames require the Hub gateway".into());
+        }
+        Operation::PullMutation { mutation } => {
+            if !settings.require_operation_credentials || !payload.is_empty() {
+                return Err("pull mutations require strict credentials and empty payload".into());
+            }
+            let credential = settings
+                .operation_credential
+                .as_ref()
+                .ok_or("pull mutation credential is missing")?;
+            let scope = crate::repository::PullOperationScope {
+                operation_id: credential.operation_id.clone(),
+                request_sha256: credential.request_sha256.clone(),
+                actor: settings.actor.clone(),
+                repository: request.repository.clone(),
+            };
+            match pulls::run_strict(
+                settings,
+                &request.repository,
+                repository,
+                gate,
+                mutation,
+                &scope,
+            ) {
+                Ok(status) => crate::binary::encode(&status)?,
+                Err(error) => {
+                    return Ok((
+                        Response {
+                            version: 1,
+                            ok: false,
+                            publication_unknown: true,
+                            error: Some(format!("pull operation requires recovery: {error}")),
+                            state: None,
+                            tip: None,
+                        },
+                        Vec::new(),
+                    ))
+                }
+            }
+        }
         Operation::UploadChunk { chunk } | Operation::QueryChunk { chunk } => {
             let writes = matches!(&original_operation, Operation::UploadChunk { .. });
             let result = if writes {
@@ -794,18 +916,209 @@ fn process_locked(
             }
         }
         Operation::RepositoryRead { request: read } => {
-            if !payload.is_empty() {
-                return Err("repository read requires empty payload".into());
-            }
-            read.validate()?;
+            read.validate_payload(payload)?;
             let state = repository.advertised_state()?;
             let reply = match &read.command {
+                protocol::RepositoryReadCommand::PushProtection { reference } => {
+                    protocol::RepositoryReadReply::PushProtection {
+                        version: 1,
+                        repository: request.repository.clone(),
+                        reference: reference.clone(),
+                        protected: settings.protection.as_ref().is_some_and(|protection| {
+                            protection.protected(&request.repository, reference)
+                        }),
+                    }
+                }
+                protocol::RepositoryReadCommand::Author { commit, public_key } => {
+                    readable_commit(repository, &request.repository, commit)?;
+                    let result =
+                        repository.inspect_author(commit, public_key.as_ref().map(|_| payload))?;
+                    protocol::RepositoryReadReply::Author { result }
+                }
+                protocol::RepositoryReadCommand::Pulls {
+                    repository: target,
+                    after,
+                    limit,
+                } => {
+                    if target != &request.repository {
+                        return Err("pull repository scope mismatch".into());
+                    }
+                    let (items, next) = repository.same_repository_pulls(target, *after, *limit)?;
+                    protocol::RepositoryReadReply::Pulls {
+                        version: 1,
+                        repository: target.clone(),
+                        items,
+                        next,
+                    }
+                }
+                protocol::RepositoryReadCommand::Pull {
+                    repository: target,
+                    number,
+                } => {
+                    if target != &request.repository {
+                        return Err("pull repository scope mismatch".into());
+                    }
+                    let record = repository.same_repository_pull(target, *number)?;
+                    let body = record.body.clone();
+                    protocol::RepositoryReadReply::Pull {
+                        version: 1,
+                        repository: target.clone(),
+                        item: protocol::RepositoryPullSummary::from_record(record),
+                        body,
+                    }
+                }
+                protocol::RepositoryReadCommand::PullEvents {
+                    repository: target,
+                    number,
+                    revision,
+                    after,
+                    limit,
+                } => {
+                    if target != &request.repository {
+                        return Err("pull event repository scope mismatch".into());
+                    }
+                    let record = repository.same_repository_pull(target, *number)?;
+                    if record.version != *revision {
+                        return Err("pull request version changed before reading events".into());
+                    }
+                    let mut events = record
+                        .events
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(index, event)| {
+                            (*index as u64) >= *after
+                                && !matches!(
+                                    event.kind,
+                                    crate::pull::PullEventKind::MutationApplied { .. }
+                                        | crate::pull::PullEventKind::SharedCapture { .. }
+                                )
+                        })
+                        .take(usize::from(*limit) + 1)
+                        .map(|(index, mut event)| {
+                            if matches!(
+                                event.kind,
+                                crate::pull::PullEventKind::HostedMergeStarted { .. }
+                            ) {
+                                event.kind = crate::pull::PullEventKind::MergeStarted;
+                            }
+                            protocol::RepositoryPullEvent {
+                                position: index as u64 + 1,
+                                event,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let next = if events.len() > usize::from(*limit) {
+                        events.pop();
+                        events.last().map(|event| event.position)
+                    } else {
+                        None
+                    };
+                    protocol::RepositoryReadReply::PullEvents {
+                        version: 1,
+                        repository: target.clone(),
+                        number: *number,
+                        revision: *revision,
+                        items: events,
+                        next,
+                    }
+                }
+                protocol::RepositoryReadCommand::CollaborationBundle {
+                    repository: target,
+                    offset,
+                    expected,
+                }
+                | protocol::RepositoryReadCommand::CollaborationEvidence {
+                    repository: target,
+                    offset,
+                    expected,
+                    ..
+                } => {
+                    use sha2::Digest;
+                    if target != &request.repository {
+                        return Err("archive repository scope mismatch".into());
+                    }
+                    let bytes = repository.collaboration_archive(target, payload)?;
+                    let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
+                    let start = usize::try_from(*offset).map_err(|_| "invalid archive offset")?;
+                    if start >= bytes.len() || expected.as_ref().is_some_and(|id| id != &sha256) {
+                        return Err("collaboration archive changed".into());
+                    }
+                    let end = bytes
+                        .len()
+                        .min(start.saturating_add(protocol::TRANSFER_CHUNK));
+                    protocol::RepositoryReadReply::CollaborationBundle {
+                        version: 1,
+                        repository: target.clone(),
+                        sha256,
+                        size: bytes.len() as u64,
+                        offset: *offset,
+                        bytes: bytes[start..end].to_vec(),
+                    }
+                }
+                protocol::RepositoryReadCommand::MergePreview {
+                    repository: target,
+                    number,
+                    revision,
+                    head,
+                    base,
+                } => {
+                    if target != &request.repository {
+                        return Err("pull repository scope mismatch".into());
+                    }
+                    let pull = repository.same_repository_pull(target, *number)?;
+                    let (fast_forward, target_changed, conflicts) =
+                        repository.preview_hosted_merge(&pull, *revision, head, base)?;
+                    protocol::RepositoryReadReply::MergePreview {
+                        version: 1,
+                        repository: target.clone(),
+                        number: *number,
+                        revision: *revision,
+                        head: head.clone(),
+                        base: base.clone(),
+                        fast_forward,
+                        target_changed,
+                        conflicts,
+                    }
+                }
+                protocol::RepositoryReadCommand::ProgramBundle {
+                    commit,
+                    offset,
+                    expected,
+                } => {
+                    use sha2::Digest;
+                    readable_commit(repository, &request.repository, commit)?;
+                    let (state, bundle) = repository.bundle_bytes(Some(commit))?;
+                    if state.tip() != Some(commit)
+                        || bundle.is_empty()
+                        || bundle.len() > 256 * 1024 * 1024
+                    {
+                        return Err(
+                            "fixed program bundle unavailable or exceeds transfer limit".into()
+                        );
+                    }
+                    let sha256 = format!("{:x}", sha2::Sha256::digest(&bundle));
+                    let start = usize::try_from(*offset).map_err(|_| "invalid bundle offset")?;
+                    if start >= bundle.len() || expected.as_ref().is_some_and(|id| id != &sha256) {
+                        return Err("program bundle changed".into());
+                    }
+                    let end = bundle
+                        .len()
+                        .min(start.saturating_add(protocol::TRANSFER_CHUNK));
+                    protocol::RepositoryReadReply::ProgramBundle {
+                        version: 1,
+                        commit: commit.clone(),
+                        sha256,
+                        size: bundle.len() as u64,
+                        offset: *offset,
+                        bytes: bundle[start..end].to_vec(),
+                    }
+                }
                 protocol::RepositoryReadCommand::Snapshot { commit } => {
                     let selected = commit.clone().or_else(|| state.tip().cloned());
                     let (parents, files) = if let Some(id) = &selected {
                         // Establish reachability at the holder, then inspect the same
                         // fixed commit under the service's repository gate.
-                        repository.reachable_object(id)?;
+                        readable_commit(repository, &request.repository, id)?;
                         let info = repository.read_commit(id)?;
                         if info.id != *id {
                             return Err("repository commit identity mismatch".into());
@@ -843,7 +1156,7 @@ fn process_locked(
                     offset,
                 } => {
                     use sha2::Digest;
-                    repository.reachable_object(commit)?;
+                    readable_commit(repository, &request.repository, commit)?;
                     let tree = repository.query_tree(commit)?;
                     if !tree.named {
                         return Err(
@@ -875,8 +1188,37 @@ fn process_locked(
                         bytes: bytes[start..end].to_vec(),
                     }
                 }
+                protocol::RepositoryReadCommand::References {
+                    namespace,
+                    after,
+                    expected,
+                } => {
+                    let page = reference_page(state, after, expected, Some(*namespace))?;
+                    let items = page
+                        .state
+                        .branches
+                        .into_iter()
+                        .map(|(name, oid)| protocol::RepositoryReadReference {
+                            name: format!("refs/heads/{name}"),
+                            oid,
+                        })
+                        .chain(page.state.tags.into_iter().map(|(name, oid)| {
+                            protocol::RepositoryReadReference {
+                                name: format!("refs/tags/{name}"),
+                                oid,
+                            }
+                        }))
+                        .collect();
+                    protocol::RepositoryReadReply::References {
+                        version: 1,
+                        branch: page.state.head,
+                        generation: page.generation,
+                        items,
+                        next: page.next,
+                    }
+                }
             };
-            reply.validate_for(&read)?;
+            reply.validate_for_repository(&read, &request.repository)?;
             crate::binary::encode(&reply)?
         }
         Operation::ObjectSlice { id, offset } => {
@@ -909,44 +1251,12 @@ fn process_locked(
             if !payload.is_empty() {
                 return Err("ref page requires an empty payload".into());
             }
-            let mut state = repository.advertised_state()?;
-            let generation = format!(
-                "{:x}",
-                <sha2::Sha256 as sha2::Digest>::digest(crate::binary::encode(&state)?)
-            );
-            if expected.as_ref().is_some_and(|e| e != &generation) {
-                return Err("references changed during pagination; restart advertisement".into());
-            }
-            let mut refs: Vec<_> = state
-                .branches
-                .iter()
-                .map(|(n, id)| (format!("refs/heads/{n}"), id.clone()))
-                .chain(
-                    state
-                        .tags
-                        .iter()
-                        .map(|(n, id)| (format!("refs/tags/{n}"), id.clone())),
-                )
-                .collect();
-            refs.sort();
-            refs.retain(|(n, _)| after.as_ref().is_none_or(|a| n > a));
-            let next = (refs.len() > 256).then(|| refs[255].0.clone());
-            state.branches.clear();
-            state.tags.clear();
-            for (name, id) in refs.into_iter().take(256) {
-                if let Some(name) = name.strip_prefix("refs/heads/") {
-                    state.branches.insert(name.into(), id);
-                } else {
-                    state
-                        .tags
-                        .insert(name.strip_prefix("refs/tags/").unwrap().into(), id);
-                }
-            }
-            crate::binary::encode(&protocol::RefPage {
-                generation,
-                state,
-                next,
-            })?
+            crate::binary::encode(&reference_page(
+                repository.advertised_state()?,
+                &after,
+                &expected,
+                None,
+            )?)?
         }
         Operation::FetchSlice { offset, expected } => {
             let options = (!payload.is_empty())
@@ -1657,6 +1967,10 @@ pub fn run(args: &[String]) -> Result<String, String> {
                 | "audit-query"
                 | "operation-context"
                 | "capacity-query"
+                | "repository-create"
+                | "repository-create-query"
+                | "repository-manage"
+                | "repository-manage-query"
         ) {
             let root = real_path(Path::new(input), true)?;
             let request_path = real_path(Path::new(output), false)?;
@@ -1669,6 +1983,17 @@ pub fn run(args: &[String]) -> Result<String, String> {
             }
             let bytes = fs::read(request_path).map_err(|e| e.to_string())?;
             protocol::validate_node_safe_json(&bytes)?;
+            if command == "repository-manage" || command == "repository-manage-query" {
+                let request = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                let reply = hosting::run(&root, &request, command == "repository-manage")?;
+                return serde_json::to_string(&reply).map_err(|e| e.to_string());
+            }
+            if command == "repository-create" || command == "repository-create-query" {
+                let request = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                let reply =
+                    repository_create::run(&root, &request, command == "repository-create")?;
+                return serde_json::to_string(&reply).map_err(|e| e.to_string());
+            }
             if command == "operation-recover" {
                 let request: protocol::OperationRecoveryRequest =
                     serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;

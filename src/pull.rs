@@ -76,6 +76,23 @@ pub enum PullEventKind {
     MergeStarted,
     Merged,
     MergeAborted,
+    Refreshed {
+        title: String,
+        body: String,
+    },
+    MutationApplied {
+        operation_id: String,
+        request_sha256: String,
+        revision: u64,
+    },
+    HostedMergeStarted {
+        operation_id: String,
+        request_sha256: String,
+    },
+    SharedCapture {
+        source_repository: String,
+        target_repository: String,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullEvent {

@@ -1010,7 +1010,7 @@ impl Repository {
         updates: &[crate::protocol::RefUpdate],
         before_receive: impl FnOnce(&[u8]) -> RepositoryResult<()>,
     ) -> Result<(), ReceiveError> {
-        self.receive_batch_checked_scoped(bytes, updates, None, before_receive, || Ok(()))
+        self.receive_batch_checked_scoped(bytes, updates, None, None, before_receive, || Ok(()))
     }
 
     pub(crate) fn receive_batch_checked_scoped(
@@ -1018,6 +1018,7 @@ impl Repository {
         bytes: &[u8],
         updates: &[crate::protocol::RefUpdate],
         scope: Option<&ScopedExecution>,
+        merge_operation: Option<&str>,
         before_receive: impl FnOnce(&[u8]) -> RepositoryResult<()>,
         before_commit: impl FnOnce() -> RepositoryResult<()>,
     ) -> Result<(), ReceiveError> {
@@ -1027,6 +1028,7 @@ impl Repository {
             true,
             false,
             scope,
+            merge_operation,
             |bundle, _| {
                 before_receive(bundle)?;
                 Ok(vec![None; updates.len()])
@@ -1058,7 +1060,16 @@ impl Repository {
         check: impl FnOnce(&[u8], &[Option<String>]) -> RepositoryResult<Vec<Option<String>>>,
         before_commit: impl FnOnce(&[Option<String>]) -> RepositoryResult<()>,
     ) -> Result<Vec<Option<String>>, ReceiveError> {
-        self.receive_batch_mode(bytes, updates, false, dry_run, scope, check, before_commit)
+        self.receive_batch_mode(
+            bytes,
+            updates,
+            false,
+            dry_run,
+            scope,
+            None,
+            check,
+            before_commit,
+        )
     }
 
     #[allow(clippy::too_many_arguments)] // Distinct authorization and publication hooks share one transaction.
@@ -1069,6 +1080,7 @@ impl Repository {
         atomic: bool,
         dry_run: bool,
         scope: Option<&ScopedExecution>,
+        merge_operation: Option<&str>,
         before_receive: impl FnOnce(&[u8], &[Option<String>]) -> RepositoryResult<Vec<Option<String>>>,
         before_commit: impl FnOnce(&[Option<String>]) -> RepositoryResult<()>,
     ) -> Result<Vec<Option<String>>, ReceiveError> {
@@ -1204,7 +1216,13 @@ impl Repository {
             let mut plan = ReferencePlan {
                 unix_seconds: reflog_timestamp()?,
                 version: 3,
-                message: if atomic { "receive-atomic" } else { "receive" }.into(),
+                message: match merge_operation {
+                    Some(id) => {
+                        require_id(id)?;
+                        format!("pr-merge-{id}")
+                    }
+                    None => if atomic { "receive-atomic" } else { "receive" }.into(),
+                },
                 head: None,
                 changes: resolved
                     .into_iter()
@@ -1279,6 +1297,7 @@ impl Repository {
             true,
             true,
             scope,
+            None,
             |quarantine, _| {
                 check(quarantine)?;
                 Ok(vec![None; updates.len()])

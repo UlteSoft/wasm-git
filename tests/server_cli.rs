@@ -292,7 +292,9 @@ fn actual_http_server_authenticates_and_remains_read_only_by_default() {
     let (response, _) = decode(&body);
     assert_eq!(response["ok"], false);
     assert_eq!(response["publication_unknown"], false);
-    assert!(response["error"].as_str().unwrap().contains("read-only"));
+    // A failed delivery-time authorization check must redact the reason.
+    assert_eq!(response["error"], "authorization unavailable before delivery; query the original operation with current authorization");
+    assert!(response["state"].is_null() && response["tip"].is_null());
     server.finish();
     assert_eq!(metadata(&repo), before);
 }
@@ -399,7 +401,9 @@ fn actual_http_push_acknowledges_only_successful_cas_and_force_policy() {
     let (_, body) = server.request(&force, Some(TOKEN));
     let (response, _) = decode(&body);
     assert_eq!(response["ok"], false);
-    assert!(response["error"].as_str().unwrap().contains("forced"));
+    // A failed delivery-time authorization check must redact the reason.
+    assert_eq!(response["error"], "authorization unavailable before delivery; query the original operation with current authorization");
+    assert!(response["state"].is_null() && response["tip"].is_null());
     server.finish();
     assert_eq!(tip(&repo), new);
     let server = Server::start(&temp, 1, true, true);

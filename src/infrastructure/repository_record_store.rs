@@ -55,6 +55,13 @@ impl From<String> for StoreError {
 pub(super) type Validate = fn(&str, Bucket, &[u8]) -> RepositoryResult<()>;
 pub(super) type Compare = fn(&str, &[u8], Bucket, &[u8]) -> RepositoryResult<()>;
 
+/// Until a migration is published, a read-only scan uses the authoritative
+/// legacy records, including an empty set for an uninitialized store.
+pub(super) enum RecordView<'a> {
+    Current(RecordStore<'a>),
+    Legacy(Vec<Seed>),
+}
+
 pub(super) struct RecordStore<'a> {
     repo: &'a Repository,
     root: PathBuf,
@@ -168,6 +175,18 @@ impl<'a> RecordStore<'a> {
         name: &str,
         legacy: impl FnOnce(Option<&[u8]>) -> RepositoryResult<Vec<Seed>>,
     ) -> RepositoryResult<Self> {
+        match Self::view(repo, name, legacy, true)? {
+            RecordView::Current(store) => Ok(store),
+            RecordView::Legacy(_) => Err("record migration did not publish a store".into()),
+        }
+    }
+
+    pub(super) fn view(
+        repo: &'a Repository,
+        name: &str,
+        legacy: impl FnOnce(Option<&[u8]>) -> RepositoryResult<Vec<Seed>>,
+        migrate: bool,
+    ) -> RepositoryResult<RecordView<'a>> {
         let marker = format!("wasm-git-record-store:{name}:1\n").into_bytes();
         let old = repo.common_metadata.join(format!("{name}.bin"));
         let root = repo.common_metadata.join(format!("{name}-records"));
@@ -188,7 +207,7 @@ impl<'a> RecordStore<'a> {
             store.verify_layout(&marker)?;
             // A previous marker rename might have returned an uncertain fence.
             sync_directory(&repo.common_metadata)?;
-            return Ok(store);
+            return Ok(RecordView::Current(store));
         }
         let seeds = legacy(bytes.as_deref())?;
         let mut expected = BTreeMap::new();
@@ -218,7 +237,6 @@ impl<'a> RecordStore<'a> {
                 inspect_migration(&staging, &marker, &expected, true)?,
             )
         } else {
-            fs::create_dir(&staging).map_err(|e| e.to_string())?;
             (
                 &staging,
                 MigrationScan {
@@ -228,6 +246,12 @@ impl<'a> RecordStore<'a> {
                 },
             )
         };
+        if !migrate {
+            return Ok(RecordView::Legacy(seeds));
+        }
+        if !root_exists && !staging_exists {
+            fs::create_dir(&staging).map_err(|e| e.to_string())?;
+        }
         for path in &scan.owner_temps {
             fs::remove_file(path).map_err(|e| e.to_string())?;
         }
@@ -272,7 +296,7 @@ impl<'a> RecordStore<'a> {
         repo.atomic_write(&old, &marker)?;
         let store = Self { repo, root };
         store.verify_layout(&marker)?;
-        Ok(store)
+        Ok(RecordView::Current(store))
     }
 
     fn verify_layout(&self, marker: &[u8]) -> RepositoryResult<()> {
@@ -335,7 +359,7 @@ impl<'a> RecordStore<'a> {
         validate: Validate,
         compare: Compare,
     ) -> RepositoryResult<Option<(Bucket, Vec<u8>)>> {
-        self.get_inner(id, validate, compare, true)
+        self.get_inner(id, validate, compare, true, true)
     }
 
     fn get_inner(
@@ -344,6 +368,7 @@ impl<'a> RecordStore<'a> {
         validate: Validate,
         compare: Compare,
         fence_active: bool,
+        recover: bool,
     ) -> RepositoryResult<Option<(Bucket, Vec<u8>)>> {
         let active = self.read(Bucket::Active, id)?;
         let terminal = self.read(Bucket::Terminal, id)?;
@@ -360,8 +385,10 @@ impl<'a> RecordStore<'a> {
                 validate(id, Bucket::Active, &active)?;
                 compare(id, &active, bucket, &payload)?;
                 self.fence(bucket)?;
-                fs::remove_file(self.path(Bucket::Active, id)).map_err(|e| e.to_string())?;
-                self.fence(Bucket::Active)?;
+                if recover {
+                    fs::remove_file(self.path(Bucket::Active, id)).map_err(|e| e.to_string())?;
+                    self.fence(Bucket::Active)?;
+                }
             } else {
                 self.fence(bucket)?;
             }
@@ -474,7 +501,7 @@ impl<'a> RecordStore<'a> {
             }
             let id = id?;
             if self
-                .get_inner(&id, validate, compare, false)?
+                .get_inner(&id, validate, compare, false, true)?
                 .is_some_and(|(bucket, _)| bucket == Bucket::Active)
             {
                 count += 1;
@@ -542,6 +569,17 @@ impl<'a> RecordStore<'a> {
         bucket: Bucket,
         validate: Validate,
         compare: Compare,
+        visit: impl FnMut(&str, &[u8]) -> RepositoryResult<()>,
+    ) -> RepositoryResult<()> {
+        self.scan(bucket, validate, compare, true, visit)
+    }
+
+    pub(super) fn scan(
+        &self,
+        bucket: Bucket,
+        validate: Validate,
+        compare: Compare,
+        recover: bool,
         mut visit: impl FnMut(&str, &[u8]) -> RepositoryResult<()>,
     ) -> RepositoryResult<()> {
         let mut visited = 0u64;
@@ -551,7 +589,9 @@ impl<'a> RecordStore<'a> {
                 return Err("active repository record index exceeds its bound".into());
             }
             let id = id?;
-            if let Some((actual, payload)) = self.get(&id, validate, compare)? {
+            if let Some((actual, payload)) =
+                self.get_inner(&id, validate, compare, true, recover)?
+            {
                 if actual == bucket {
                     visit(&id, &payload)?;
                 }

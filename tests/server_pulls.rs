@@ -68,16 +68,35 @@ struct Server {
 }
 impl Server {
     fn start(root: &Path, protected: bool, extras: &[&str]) -> Self {
-        let policy = compile(
+        let protection = protected.then(|| {
+            json!({"version":1,"rules":[{"repository":"project","branches":["refs/heads/main"],"required_reviews":1,"required_checks":["build"],"check_issuers":{"build":["ci"]}}]})
+        });
+        Self::start_with_protection(root, protection, extras)
+    }
+    fn start_with_protection(
+        root: &Path,
+        protection: Option<serde_json::Value>,
+        extras: &[&str],
+    ) -> Self {
+        Self::start_with_policy(
             root,
-            "policy",
+            protection,
             json!({"version":3,"principals":[
                 {"name":"alice","token_sha256":format!("{:x}",Sha256::digest(b"alice")),"grants":[{"repository":"*","read":true,"write":["refs/heads/*"],"force":true,"create":true}]},
                 {"name":"bob","token_sha256":format!("{:x}",Sha256::digest(b"bob")),"grants":[{"repository":"project","read":true,"write":["refs/heads/*"],"force":true,"create":false}]},
                 {"name":"ci","token_sha256":format!("{:x}",Sha256::digest(b"ci")),"grants":[{"repository":"project","read":true,"write":["refs/heads/*"],"force":false,"create":false}]},
                 {"name":"reader","token_sha256":format!("{:x}",Sha256::digest(b"reader")),"grants":[{"repository":"project","read":true,"write":[],"force":false,"create":false}]}
             ]}),
-        );
+            extras,
+        )
+    }
+    fn start_with_policy(
+        root: &Path,
+        protection: Option<serde_json::Value>,
+        policy: serde_json::Value,
+        extras: &[&str],
+    ) -> Self {
+        let policy = compile(root, "policy", policy);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasm-git-server"));
         cmd.args([
             "--root",
@@ -89,12 +108,8 @@ impl Server {
             "--policy",
             policy.to_str().unwrap(),
         ]);
-        if protected {
-            let protection = compile(
-                root,
-                "protection",
-                json!({"version":1,"rules":[{"repository":"project","branches":["refs/heads/main"],"required_reviews":1,"required_checks":["build"],"check_issuers":{"build":["ci"]}}]}),
-            );
+        if let Some(protection) = protection {
+            let protection = compile(root, "protection", protection);
             cmd.arg("--protection").arg(protection);
         }
         let mut child = cmd
@@ -165,6 +180,103 @@ impl Server {
         )
     }
 }
+
+#[test]
+fn missing_or_overlapping_check_issuers_fail_closed() {
+    for rules in [
+        json!([{"repository":"project","branches":["refs/heads/main"],"required_reviews":1,"required_checks":["build"]}]),
+        json!([
+            {"repository":"project","branches":["refs/heads/main"],"required_reviews":1,"required_checks":["build"],"check_issuers":{"build":["ci"]}},
+            {"repository":"project","branches":["refs/heads/*"],"required_reviews":0,"required_checks":["build"]}
+        ]),
+        json!([]),
+    ] {
+        let t = Temp::new();
+        fixture(&t);
+        let s = Server::start_with_protection(&t.0, Some(json!({"version":1,"rules":rules})), &[]);
+        let mut p = s.record("alice", create(false));
+        p = s.record("bob", review(&p, ReviewDecision::Approve));
+        for actor in ["bob", "ci"] {
+            assert!(s
+                .pull(actor, check(&p, CheckState::Success))
+                .unwrap_err()
+                .contains("issuer"));
+        }
+        if !rules.as_array().unwrap().is_empty() {
+            assert!(s
+                .pull("bob", merge(&p, MergeMethod::FastForward))
+                .unwrap_err()
+                .contains("check"));
+        }
+    }
+}
+
+#[test]
+fn previously_recorded_check_is_not_trusted_after_issuer_removal() {
+    let t = Temp::new();
+    fixture(&t);
+    let protection = |issuer: bool| {
+        if issuer {
+            json!({"version":1,"rules":[{"repository":"project","branches":["refs/heads/main"],"required_reviews":1,"required_checks":["build"],"check_issuers":{"build":["bob"]}}]})
+        } else {
+            json!({"version":1,"rules":[{"repository":"project","branches":["refs/heads/main"],"required_reviews":1,"required_checks":["build"]}]})
+        }
+    };
+    let s = Server::start_with_protection(&t.0, Some(protection(true)), &[]);
+    let mut p = s.record("alice", create(false));
+    p = s.record("bob", review(&p, ReviewDecision::Approve));
+    p = s.record("bob", check(&p, CheckState::Success));
+    drop(s);
+    fs::remove_file(t.0.join("policy.bin")).unwrap();
+    fs::remove_file(t.0.join("protection.bin")).unwrap();
+    let s = Server::start_with_protection(&t.0, Some(protection(false)), &[]);
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("check"));
+}
+
+#[test]
+fn latest_check_cannot_fall_back_after_issuer_change() {
+    let initial = json!({"repository":"project","branches":["refs/heads/main"],"required_reviews":0,
+        "required_checks":["build"],"check_issuers":{"build":["ci","bob"]}});
+    let restricted = json!({"repository":"project","branches":["refs/heads/*"],"required_reviews":0,
+        "required_checks":["build"],"check_issuers":{"build":["ci"]}});
+    for (state, rules) in [
+        (CheckState::Failure, json!([restricted])),
+        (CheckState::Success, json!([initial, restricted])),
+    ] {
+        let t = Temp::new();
+        let (repo, _, base, head) = fixture(&t);
+        let start = |rules| {
+            let protection = json!({"version":1,"rules":rules});
+            Server::start_with_protection(&t.0, Some(protection), &[])
+        };
+        let s = start(json!([initial]));
+        let mut p = s.record("alice", create(false));
+        p = s.record("ci", check(&p, CheckState::Success));
+        p = s.record("bob", check(&p, state));
+        drop(s);
+        fs::remove_file(t.0.join("policy.bin")).unwrap();
+        fs::remove_file(t.0.join("protection.bin")).unwrap();
+
+        let s = start(rules);
+        assert!(s
+            .pull("alice", merge(&p, MergeMethod::FastForward))
+            .unwrap_err()
+            .contains("check"));
+        assert_eq!(repo.resolve("HEAD").unwrap(), base);
+        p = s.record("ci", check(&p, CheckState::Success));
+        assert!(s
+            .pull("bob", check(&p, CheckState::Failure))
+            .unwrap_err()
+            .contains("issuer"));
+        let merged = s.record("alice", merge(&p, MergeMethod::FastForward));
+        assert_eq!(merged.state, PullState::Merged);
+        assert_eq!(repo.resolve("HEAD").unwrap(), head);
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -337,6 +449,46 @@ fn cross_fork_protection_requires_fresh_independent_review_and_trusted_ci() {
 }
 
 #[test]
+fn protected_tags_reject_an_authorized_force_update() {
+    let t = Temp::new();
+    let (repo, _, base, _) = fixture(&t);
+    repo.create_tag("stable", &base).unwrap();
+    let rules = json!({"version":1,"rules":[{"repository":"project","branches":["refs/tags/stable"],"required_reviews":0,"required_checks":[]}]});
+    let policy = json!({"version":3,"principals":[{"name":"alice","token_sha256":format!("{:x}",Sha256::digest(b"alice")),
+        "grants":[{"repository":"project","read":true,"write":["refs/tags/*"],"force":true,"create":false}]}]});
+    let server = Server::start_with_policy(&t.0, Some(rules), policy, &[]);
+    let protected = server
+        .rpc(
+            "alice",
+            Operation::UpdateRef {
+                namespace: RefNamespace::Tag,
+                name: "stable".into(),
+                expected: Some(base.clone()),
+                new: None,
+                force: true,
+            },
+            &[],
+        )
+        .0;
+    assert!(!protected.ok);
+    let allowed = server
+        .rpc(
+            "alice",
+            Operation::UpdateRef {
+                namespace: RefNamespace::Tag,
+                name: "test".into(),
+                expected: None,
+                new: Some(base.clone()),
+                force: false,
+            },
+            &[],
+        )
+        .0;
+    assert!(allowed.ok, "{:?}", allowed.error);
+    assert_eq!(repo.state().unwrap().tags.get("stable"), Some(&base));
+}
+
+#[test]
 fn direct_atomic_and_partial_push_cannot_bypass_pr_protection() {
     let t = Temp::new();
     let (repo, fork, base, head) = fixture(&t);
@@ -366,7 +518,12 @@ fn direct_atomic_and_partial_push_cannot_bypass_pr_protection() {
         )
         .0;
     assert!(!single.ok);
-    assert!(single.error.unwrap().contains("protected"));
+    assert!(!single.publication_unknown);
+    let error = single.error.unwrap();
+    assert!(
+        error.contains("authorization unavailable before delivery"),
+        "{error}"
+    );
     let bytes = binary::encode(&BatchPublication {
         updates: vec![update],
         bundle,
@@ -387,7 +544,11 @@ fn direct_atomic_and_partial_push_cannot_bypass_pr_protection() {
         )
         .0;
     assert!(!upload.ok);
-    assert!(upload.error.unwrap().contains("protected"));
+    assert!(!upload.publication_unknown);
+    assert!(upload
+        .error
+        .unwrap()
+        .contains("authorization unavailable before delivery"));
     let partial = binary::encode(&protocol::OptionsPublication {
         publication: binary::decode(&bytes).unwrap(),
         options: vec![],
@@ -876,7 +1037,7 @@ fn changed_target_invalidates_approvals_even_when_the_source_is_unchanged() {
         .unwrap_err()
         .contains("approvals"));
     assert!(
-        matches!(&p.events.last().unwrap().kind,PullEventKind::Updated { title,.. } if title=="Refreshed proposal")
+        matches!(&p.events.last().unwrap().kind,PullEventKind::Refreshed { title,.. } if title=="Refreshed proposal")
     );
     p = s.record("bob", review(&p, ReviewDecision::Approve));
     assert!(s
@@ -888,6 +1049,216 @@ fn changed_target_invalidates_approvals_even_when_the_source_is_unchanged() {
         s.record("bob", merge(&p, MergeMethod::Merge)).state,
         PullState::Merged
     );
+}
+
+#[test]
+fn same_repository_refresh_requires_new_reviews_and_checks() {
+    let t = Temp::new();
+    let repo = Repository::init(t.0.join("project")).unwrap();
+    let base = repo.commit(WASM, "base").unwrap();
+    repo.create_branch("topic", &base).unwrap();
+    repo.switch_branch("topic").unwrap();
+    let head = repo.commit(&custom(b'x', 1), "feature").unwrap();
+    repo.switch_branch("main").unwrap();
+    let s = Server::start(&t.0, true, &[]);
+    let mut p = s.record(
+        "alice",
+        PullCommand::Create {
+            source_repository: "project".into(),
+            source_branch: "topic".into(),
+            base_branch: "main".into(),
+            title: "Feature".into(),
+            body: String::new(),
+            draft: false,
+        },
+    );
+    assert_eq!((&p.base, &p.head), (&base, &head));
+    assert!(s
+        .pull("alice", review(&p, ReviewDecision::Approve))
+        .unwrap_err()
+        .contains("own"));
+    p = s.record("bob", review(&p, ReviewDecision::Approve));
+    assert!(s
+        .pull("bob", check(&p, CheckState::Success))
+        .unwrap_err()
+        .contains("issuer"));
+    p = s.record("ci", check(&p, CheckState::Success));
+    p = s.record(
+        "alice",
+        PullCommand::Update {
+            number: p.number,
+            version: p.version,
+            title: None,
+            body: None,
+            refresh: true,
+        },
+    );
+    assert_eq!((&p.base, &p.head), (&base, &head));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("approvals"));
+    p = s.record("bob", review(&p, ReviewDecision::Approve));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("check"));
+    p = s.record("ci", check(&p, CheckState::Success));
+    repo.switch_branch("topic").unwrap();
+    let next_head = repo.commit(&custom(b'x', 2), "feature update").unwrap();
+    repo.switch_branch("main").unwrap();
+    p = s.record(
+        "alice",
+        PullCommand::Update {
+            number: p.number,
+            version: p.version,
+            title: None,
+            body: None,
+            refresh: true,
+        },
+    );
+    assert_eq!((&p.base, &p.head), (&base, &next_head));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("approvals"));
+    repo.update_reference(
+        "refs/heads/topic",
+        Some(&head),
+        Some(&next_head),
+        "restore",
+        false,
+    )
+    .unwrap();
+    p = s.record(
+        "alice",
+        PullCommand::Update {
+            number: p.number,
+            version: p.version,
+            title: None,
+            body: None,
+            refresh: true,
+        },
+    );
+    assert_eq!((&p.base, &p.head), (&base, &head));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("approvals"));
+    p = s.record("bob", review(&p, ReviewDecision::Approve));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("check"));
+    repo.update_reference(
+        "refs/heads/topic",
+        Some(&next_head),
+        Some(&head),
+        "restore",
+        false,
+    )
+    .unwrap();
+    p = s.record(
+        "alice",
+        PullCommand::Update {
+            number: p.number,
+            version: p.version,
+            title: None,
+            body: None,
+            refresh: true,
+        },
+    );
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("approvals"));
+    p = s.record("bob", review(&p, ReviewDecision::Approve));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::FastForward))
+        .unwrap_err()
+        .contains("check"));
+    p = s.record("ci", check(&p, CheckState::Success));
+    let target = repo.commit(WASM, "target update").unwrap();
+    assert!(s.pull("bob", merge(&p, MergeMethod::Merge)).is_err());
+    assert_eq!(repo.resolve("HEAD").unwrap(), target);
+    p = s.record(
+        "alice",
+        PullCommand::Update {
+            number: p.number,
+            version: p.version,
+            title: None,
+            body: None,
+            refresh: true,
+        },
+    );
+    assert_eq!((&p.base, &p.head), (&target, &next_head));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::Merge))
+        .unwrap_err()
+        .contains("approvals"));
+    p = s.record("bob", review(&p, ReviewDecision::Approve));
+    assert!(s
+        .pull("bob", merge(&p, MergeMethod::Merge))
+        .unwrap_err()
+        .contains("check"));
+    p = s.record("ci", check(&p, CheckState::Success));
+    assert_eq!(
+        s.record("bob", merge(&p, MergeMethod::Merge)).state,
+        PullState::Merged
+    );
+}
+
+#[test]
+fn revoked_author_cannot_mutate_but_target_writer_can() {
+    let t = Temp::new();
+    let repo = Repository::init(t.0.join("project")).unwrap();
+    let base = repo.commit(WASM, "base").unwrap();
+    repo.create_branch("topic", &base).unwrap();
+    repo.switch_branch("topic").unwrap();
+    repo.commit(&custom(b'x', 1), "feature").unwrap();
+    repo.switch_branch("main").unwrap();
+    let s = Server::start(&t.0, false, &[]);
+    let p = s.record(
+        "bob",
+        PullCommand::Create {
+            source_repository: "project".into(),
+            source_branch: "topic".into(),
+            base_branch: "main".into(),
+            title: "Feature".into(),
+            body: String::new(),
+            draft: false,
+        },
+    );
+    let policy = json!({"version":3,"principals":[
+        {"name":"alice","token_sha256":format!("{:x}",Sha256::digest(b"alice")),"grants":[{"repository":"project","read":true,"write":["refs/heads/main"],"force":false,"create":false}]},
+        {"name":"bob","token_sha256":format!("{:x}",Sha256::digest(b"bob")),"grants":[{"repository":"project","read":true,"write":[],"force":false,"create":false}]}
+    ]});
+    let request = t.0.join("revoke.json");
+    fs::write(
+        &request,
+        json!({"version":1,"operation_id":"a".repeat(64),"expected_generation":1,"policy":policy})
+            .to_string(),
+    )
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&success(
+        Command::new(env!("CARGO_BIN_EXE_wasm-git-server"))
+            .args(["--format", "json", "policy-set"])
+            .arg(&t.0)
+            .arg(&request)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(reply["result"]["value"]["outcome"], "applied");
+    let edit = || PullCommand::Update {
+        number: p.number,
+        version: p.version,
+        title: Some("Revised".into()),
+        body: None,
+        refresh: false,
+    };
+    assert!(s.pull("bob", edit()).unwrap_err().contains("authorization"));
+    assert_eq!(s.record("alice", edit()).title, "Revised");
 }
 
 #[test]

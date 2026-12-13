@@ -19,6 +19,7 @@ pub(super) fn observation_scope(operation: &Operation) -> Option<AuditObservatio
         | Operation::CancelScopedUpload { .. }
         | Operation::QueryScopedUpload { .. } => Some(AuditObservationScope::UploadSession),
         Operation::ReleaseRetention { .. } => Some(AuditObservationScope::Retention),
+        Operation::PullMutation { .. } => Some(AuditObservationScope::Pull),
         _ => None,
     }
 }
@@ -27,6 +28,29 @@ fn observed<T: serde::Serialize>(value: &T) -> Result<AuditEvidenceObservation, 
     Ok(AuditEvidenceObservation::Observed {
         sha256: format!("{:x}", Sha256::digest(crate::binary::encode(value)?)),
     })
+}
+
+fn pull_scope(
+    actor: &str,
+    request: &Request,
+    mutation: &protocol::PullMutation,
+) -> Result<crate::repository::PullOperationScope, String> {
+    mutation.validate()?;
+    Ok(crate::repository::PullOperationScope {
+        operation_id: mutation.operation_id.clone(),
+        request_sha256: request.credential_digest(&format!("{:x}", Sha256::digest([])))?,
+        actor: actor.into(),
+        repository: request.repository.clone(),
+    })
+}
+fn pull_evidence(
+    status: &protocol::PullMutationStatus,
+) -> Result<AuditEvidenceObservation, String> {
+    if matches!(status.state, protocol::PullMutationState::Unobserved) {
+        Ok(AuditEvidenceObservation::Unobserved)
+    } else {
+        observed(status)
+    }
 }
 
 fn chunk_evidence(
@@ -111,6 +135,11 @@ pub(super) fn observe_native(
     request: &Request,
 ) -> Result<AuditEvidenceObservation, String> {
     match &request.operation {
+        Operation::PullMutation { mutation } => {
+            let status =
+                repository.pull_operation_status(gate, &pull_scope(actor, request, mutation)?)?;
+            pull_evidence(&status)
+        }
         Operation::UploadChunk { chunk } => {
             let status = repository
                 .scoped_chunk_query(gate, chunk)
@@ -227,12 +256,28 @@ fn native_state(
             }),
             None,
         ),
-        Operation::ReleaseRetention { .. } => (None, None),
+        Operation::ReleaseRetention { .. } | Operation::PullMutation { .. } => (None, None),
         _ => return Err("unsupported recovery action".into()),
     };
     let path = repository_path_in(root, name)?;
     let repository = Repository::open_for_recovery(&path, scope.as_ref())?;
     let gate = repository.service_lock(TIMEOUT)?;
+    if let Operation::PullMutation { mutation } = &original.request.operation {
+        let scope = pull_scope(actor, &original.request, mutation)?;
+        if let protocol::PullMutationCommand::Merge { number, .. } = &mutation.command {
+            repository.reconcile_hosted_merge(&gate, &scope, *number)?;
+        }
+        let number = mutation.command.number();
+        let status = if request.action == RecoveryAuditAction::Close {
+            admin_identity::authorize_recovery_root(root)?;
+            repository.close_pull_operation(&gate, &scope, number)?
+        } else {
+            repository.pull_operation_status(&gate, &scope)?
+        };
+        status.validate_scope(original)?;
+        let evidence = pull_evidence(&status)?;
+        return Ok((RecoveryState::Pull { status }, evidence));
+    }
     if let Operation::ReleaseRetention { command } = &original.request.operation {
         return retention(root, &repository, name, actor, command, request.action);
     }

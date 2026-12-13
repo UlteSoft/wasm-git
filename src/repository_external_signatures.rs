@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 1024 * 1024;
 const NAMESPACE: &str = "commit@wasm-git";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
 pub enum SignatureFormat {
     Native,
     Ssh,
@@ -32,6 +33,27 @@ pub(super) struct ExternalSignature {
 }
 
 struct Workspace(PathBuf);
+
+enum ToolFailure {
+    Unavailable(AuthorVerificationReason),
+    Rejected { stdout: Vec<u8>, stderr: Vec<u8> },
+}
+fn tool_error<E>(_: E) -> ToolFailure {
+    ToolFailure::Unavailable(AuthorVerificationReason::ToolError)
+}
+
+impl ToolFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Unavailable(reason) => format!("signature tool unavailable: {reason:?}"),
+            Self::Rejected { stderr, .. } => format!(
+                "signature tool rejected the operation: {}",
+                String::from_utf8_lossy(&stderr)
+            ),
+        }
+    }
+}
+
 impl Workspace {
     fn new() -> RepositoryResult<Self> {
         let path = std::env::temp_dir().join(unique_name("wasm-git-signature"));
@@ -53,49 +75,68 @@ impl Workspace {
         write_new_file(&path, bytes)?;
         Ok(path)
     }
-    fn run(&self, mut command: Command, input: &[u8]) -> RepositoryResult<Vec<u8>> {
+    fn run(&self, command: Command, input: &[u8]) -> RepositoryResult<Vec<u8>> {
+        self.run_checked(command, input)
+            .map_err(ToolFailure::message)
+    }
+    fn run_checked(&self, mut command: Command, input: &[u8]) -> Result<Vec<u8>, ToolFailure> {
         let name = unique_name("command");
-        let stdin = self.put(&format!("{name}.in"), input)?;
-        let stdout = self.put(&format!("{name}.out"), &[])?;
-        let stderr = self.put(&format!("{name}.err"), &[])?;
+        let stdin = self.put(&format!("{name}.in"), input).map_err(tool_error)?;
+        let stdout = self.put(&format!("{name}.out"), &[]).map_err(tool_error)?;
+        let stderr = self.put(&format!("{name}.err"), &[]).map_err(tool_error)?;
         command
             .current_dir(&self.0)
             .env("LC_ALL", "C")
             .env("SSH_ASKPASS_REQUIRE", "never")
-            .stdin(Stdio::from(File::open(stdin).map_err(|e| e.to_string())?))
+            .stdin(Stdio::from(File::open(stdin).map_err(tool_error)?))
             .stdout(Stdio::from(
                 OpenOptions::new()
                     .write(true)
                     .open(&stdout)
-                    .map_err(|e| e.to_string())?,
+                    .map_err(tool_error)?,
             ))
             .stderr(Stdio::from(
                 OpenOptions::new()
                     .write(true)
                     .open(&stderr)
-                    .map_err(|e| e.to_string())?,
+                    .map_err(tool_error)?,
             ));
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("start signature tool: {e}"))?;
+        let mut child = command.spawn().map_err(|e| {
+            ToolFailure::Unavailable(if e.kind() == std::io::ErrorKind::NotFound {
+                AuthorVerificationReason::ToolMissing
+            } else {
+                AuthorVerificationReason::ToolError
+            })
+        })?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let result = loop {
             let bounded = [&stdout, &stderr]
                 .iter()
                 .all(|p| fs::metadata(p).is_ok_and(|m| m.len() <= LIMIT as u64));
-            if !bounded || Instant::now() >= deadline {
-                break Err("signature tool exceeded output or 30-second time limit".into());
+            if !bounded {
+                break Err(ToolFailure::Unavailable(
+                    AuthorVerificationReason::ToolError,
+                ));
+            }
+            if Instant::now() >= deadline {
+                break Err(ToolFailure::Unavailable(
+                    AuthorVerificationReason::ToolTimeout,
+                ));
             }
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break Ok(()),
                 Ok(Some(_)) => {
-                    break Err(format!(
-                        "signature tool rejected the operation: {}",
-                        String::from_utf8_lossy(&read_regular(&stderr)?)
-                    ))
+                    break Err(ToolFailure::Rejected {
+                        stdout: read_regular(&stdout).map_err(tool_error)?,
+                        stderr: read_regular(&stderr).map_err(tool_error)?,
+                    })
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(e) => break Err(e.to_string()),
+                Err(_) => {
+                    break Err(ToolFailure::Unavailable(
+                        AuthorVerificationReason::ToolError,
+                    ))
+                }
             }
         };
         if result.is_err() {
@@ -103,9 +144,11 @@ impl Workspace {
             let _ = child.wait();
         }
         result?;
-        let bytes = read_regular(&stdout)?;
+        let bytes = read_regular(&stdout).map_err(tool_error)?;
         if bytes.len() > LIMIT {
-            return Err("signature output exceeds 1 MiB".into());
+            return Err(ToolFailure::Unavailable(
+                AuthorVerificationReason::ToolError,
+            ));
         }
         Ok(bytes)
     }
@@ -174,6 +217,14 @@ fn ssh_public_text(bytes: &[u8]) -> RepositoryResult<String> {
         ssh_algorithm(bytes)?,
         STANDARD.encode(bytes)
     ))
+}
+pub(super) fn validate_ssh_public(public: &[u8]) -> RepositoryResult<()> {
+    let work = Workspace::new()?;
+    let file = work.put("ssh.public", ssh_public_text(public)?.as_bytes())?;
+    let mut command = Command::new("ssh-keygen");
+    command.args(["-l", "-f"]).arg(file);
+    work.run(command, &[])?;
+    Ok(())
 }
 fn armor(bytes: &[u8]) -> Vec<u8> {
     format!(
@@ -253,7 +304,11 @@ pub(super) fn import_public(format: SignatureFormat, path: &Path) -> RepositoryR
         return Err("public key exceeds 1 MiB".into());
     }
     match format {
-        SignatureFormat::Ssh => decode_ssh_public(&bytes),
+        SignatureFormat::Ssh => {
+            let public = decode_ssh_public(&bytes)?;
+            validate_ssh_public(&public)?;
+            Ok(public)
+        }
         SignatureFormat::Openpgp => {
             let work = Workspace::new()?;
             pgp_fingerprint(&work, &bytes)?;
@@ -266,6 +321,17 @@ pub(super) fn import_public(format: SignatureFormat, path: &Path) -> RepositoryR
         }
         SignatureFormat::Native => Err("native public keys use the native importer".into()),
     }
+}
+pub(super) fn import_public_bytes(
+    format: SignatureFormat,
+    bytes: &[u8],
+) -> RepositoryResult<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > LIMIT {
+        return Err("public key exceeds bounds".into());
+    }
+    let work = Workspace::new()?;
+    let path = work.put("input.public", bytes)?;
+    import_public(format, &path)
 }
 pub(super) fn public_for_signing(format: SignatureFormat, key: &Path) -> RepositoryResult<Vec<u8>> {
     let work = Workspace::new()?;
@@ -371,23 +437,51 @@ pub(super) fn verify(
     message: &[u8],
     trusted_public: Option<&[u8]>,
 ) -> RepositoryResult<()> {
-    let envelope = decode(signature)?;
-    let public = trusted_public.unwrap_or(&envelope.public);
-    if key_id(signature.version, public)? != signature.public_key {
-        return Err("external signing key identity mismatch".into());
+    verify_checked(signature, message, trusted_public)
+        .map_err(|reason| format!("author verification failed: {reason:?}"))
+}
+
+fn key_error(error: String) -> AuthorVerificationReason {
+    if error.contains("ToolMissing") {
+        AuthorVerificationReason::ToolMissing
+    } else if error.contains("ToolTimeout") {
+        AuthorVerificationReason::ToolTimeout
+    } else {
+        AuthorVerificationReason::KeyUnavailable
     }
-    let work = Workspace::new()?;
+}
+
+pub(super) fn verify_checked(
+    signature: &AuthorSignature,
+    message: &[u8],
+    trusted_public: Option<&[u8]>,
+) -> Result<(), AuthorVerificationReason> {
+    use AuthorVerificationReason::*;
+    let envelope = decode(signature).map_err(|_| InvalidSignature)?;
+    let public = trusted_public.unwrap_or(&envelope.public);
+    if key_id(signature.version, public).map_err(key_error)? != signature.public_key {
+        return Err(if trusted_public.is_some() {
+            KeyMismatch
+        } else {
+            InvalidSignature
+        });
+    }
+    let work = Workspace::new().map_err(|_| ToolError)?;
     match signature.version {
         2 => {
-            let allowed = work.put(
-                "allowed-signers",
-                format!(
-                    "wasm-git-author namespaces=\"{NAMESPACE}\" {}\n",
-                    ssh_public_text(public)?
+            let allowed = work
+                .put(
+                    "allowed-signers",
+                    format!(
+                        "wasm-git-author namespaces=\"{NAMESPACE}\" {}\n",
+                        ssh_public_text(public).map_err(|_| KeyUnavailable)?
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )?;
-            let sig = work.put("signature", &armor(&envelope.signature))?;
+                .map_err(|_| ToolError)?;
+            let sig = work
+                .put("signature", &armor(&envelope.signature))
+                .map_err(|_| ToolError)?;
             let mut command = Command::new("ssh-keygen");
             command
                 .args([
@@ -402,55 +496,74 @@ pub(super) fn verify(
                 .arg(allowed)
                 .arg("-s")
                 .arg(sig);
-            work.run(command, message)?;
+            match work.run_checked(command, message) {
+                Ok(_) => Ok(()),
+                Err(ToolFailure::Unavailable(reason)) => Err(reason),
+                Err(ToolFailure::Rejected { stderr, .. }) => {
+                    let text = String::from_utf8_lossy(&stderr);
+                    if text.contains("incorrect signature")
+                        || text.contains("Could not verify signature")
+                        || text.contains("Signature verification failed")
+                    {
+                        Err(InvalidSignature)
+                    } else {
+                        Err(ToolError)
+                    }
+                }
+            }
         }
         3 => {
-            let fingerprint = pgp_fingerprint(&work, public)?;
-            let public_file = work.put("public.pgp", public)?;
+            let fingerprint = pgp_fingerprint(&work, public).map_err(key_error)?;
+            let public_file = work.put("public.pgp", public).map_err(|_| ToolError)?;
             let mut command = work.gpg();
             command.arg("--import").arg(public_file);
-            work.run(command, &[])?;
-            let sig = work.put("signature.pgp", &envelope.signature)?;
-            let data = work.put("message", message)?;
+            match work.run_checked(command, &[]) {
+                Ok(_) => (),
+                Err(ToolFailure::Unavailable(reason)) => return Err(reason),
+                Err(ToolFailure::Rejected { .. }) => return Err(KeyUnavailable),
+            }
+            let sig = work
+                .put("signature.pgp", &envelope.signature)
+                .map_err(|_| ToolError)?;
+            let data = work.put("message", message).map_err(|_| ToolError)?;
             let mut command = work.gpg();
             command
                 .args(["--status-fd=1", "--verify"])
                 .arg(sig)
                 .arg(data);
-            let output =
-                String::from_utf8(work.run(command, &[])?).map_err(|_| "invalid GPG status")?;
+            let (output, success) = match work.run_checked(command, &[]) {
+                Ok(output) => (output, true),
+                Err(ToolFailure::Unavailable(reason)) => return Err(reason),
+                Err(ToolFailure::Rejected { stdout, .. }) => (stdout, false),
+            };
+            let output = String::from_utf8(output).map_err(|_| ToolError)?;
             let mut valid = 0;
             for line in output.lines().filter_map(|s| s.strip_prefix("[GNUPG:] ")) {
                 let fields: Vec<_> = line.split_whitespace().collect();
                 match fields.first().copied() {
                     Some("VALIDSIG") => {
                         if fields.len() < 10 {
-                            return Err("invalid GPG VALIDSIG record".into());
+                            return Err(ToolError);
                         }
                         let primary = fields.get(10).unwrap_or(&fields[1]);
                         if *primary != fingerprint {
-                            return Err(
-                                "OpenPGP signer does not match the selected primary key".into()
-                            );
+                            return Err(InvalidSignature);
                         }
                         valid += 1;
                     }
-                    Some(
-                        "BADSIG" | "ERRSIG" | "REVKEYSIG" | "EXPKEYSIG" | "EXPSIG" | "KEYREVOKED"
-                        | "KEYEXPIRED" | "SIGEXPIRED",
-                    ) => {
-                        return Err(
-                            "OpenPGP signature or key is invalid, expired, or revoked".into()
-                        )
-                    }
+                    Some("BADSIG") => return Err(InvalidSignature),
+                    Some("REVKEYSIG" | "KEYREVOKED") => return Err(KeyRevoked),
+                    Some("EXPKEYSIG" | "KEYEXPIRED") => return Err(KeyExpired),
+                    Some("EXPSIG" | "SIGEXPIRED") => return Err(SignatureExpired),
+                    Some("ERRSIG") => return Err(ToolError),
                     _ => (),
                 }
             }
-            if valid != 1 {
-                return Err("expected exactly one valid OpenPGP signature".into());
+            if !success || valid != 1 {
+                return Err(ToolError);
             }
+            Ok(())
         }
-        _ => return Err("unsupported external signature".into()),
+        _ => Err(KeyUnavailable),
     }
-    Ok(())
 }

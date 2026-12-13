@@ -85,7 +85,7 @@ fn exact_core_policy_is_distinct_from_maximal_recognition() {
         .iter()
         .any(|e| e.feature == "bulk_memory_opt"));
     assert!(feature_set::exact(&["not-a-feature".into()]).is_err());
-    assert_eq!(feature_set::CORE_FEATURES.len(), 31);
+    assert_eq!(feature_set::CORE_FEATURES.len(), 32);
     let expected = wasmparser::WasmFeatures::all()
         .iter_names()
         .filter(|(name, _)| {
