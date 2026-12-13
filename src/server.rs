@@ -793,6 +793,92 @@ fn process_locked(
                 }
             }
         }
+        Operation::RepositoryRead { request: read } => {
+            if !payload.is_empty() {
+                return Err("repository read requires empty payload".into());
+            }
+            read.validate()?;
+            let state = repository.advertised_state()?;
+            let reply = match &read.command {
+                protocol::RepositoryReadCommand::Snapshot { commit } => {
+                    let selected = commit.clone().or_else(|| state.tip().cloned());
+                    let (parents, files) = if let Some(id) = &selected {
+                        // Establish reachability at the holder, then inspect the same
+                        // fixed commit under the service's repository gate.
+                        repository.reachable_object(id)?;
+                        let info = repository.read_commit(id)?;
+                        if info.id != *id {
+                            return Err("repository commit identity mismatch".into());
+                        }
+                        let tree = repository.query_tree(id)?;
+                        if !tree.named {
+                            return Err(
+                                "legacy unnamed program is not supported by repository read".into(),
+                            );
+                        }
+                        let files = tree
+                            .entries
+                            .into_iter()
+                            .map(|entry| protocol::RepositoryReadEntry {
+                                path: entry.path,
+                                oid: entry.object_id,
+                                size: entry.byte_len,
+                            })
+                            .collect();
+                        (info.commit.parents, files)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    protocol::RepositoryReadReply::Snapshot {
+                        version: 1,
+                        branch: state.head,
+                        commit: selected,
+                        parents,
+                        files,
+                    }
+                }
+                protocol::RepositoryReadCommand::File {
+                    commit,
+                    path,
+                    offset,
+                } => {
+                    use sha2::Digest;
+                    repository.reachable_object(commit)?;
+                    let tree = repository.query_tree(commit)?;
+                    if !tree.named {
+                        return Err(
+                            "legacy unnamed program is not supported by repository read".into()
+                        );
+                    }
+                    let entry = tree
+                        .entries
+                        .into_iter()
+                        .find(|entry| &entry.path == path)
+                        .ok_or("file not found in requested commit")?;
+                    let mut files = repository.files_at(commit)?.files;
+                    let bytes = files.remove(path).ok_or("file bytes are unavailable")?;
+                    if entry.byte_len != bytes.len() as u64 || *offset > bytes.len() as u64 {
+                        return Err("invalid file extent".into());
+                    }
+                    let start = usize::try_from(*offset).map_err(|_| "invalid file offset")?;
+                    let end = bytes
+                        .len()
+                        .min(start.saturating_add(protocol::TRANSFER_CHUNK));
+                    protocol::RepositoryReadReply::File {
+                        version: 1,
+                        commit: commit.clone(),
+                        path: path.clone(),
+                        oid: entry.object_id,
+                        sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
+                        size: bytes.len() as u64,
+                        offset: *offset,
+                        bytes: bytes[start..end].to_vec(),
+                    }
+                }
+            };
+            reply.validate_for(&read)?;
+            crate::binary::encode(&reply)?
+        }
         Operation::ObjectSlice { id, offset } => {
             if !payload.is_empty() {
                 return Err("object slice requires empty payload".into());
@@ -1123,6 +1209,7 @@ impl PreparedReply {
                 crate::cli_error(&format!("authorization before delivery: {cause}"));
                 let mutates = match &request.operation {
                     Operation::Advertise {}
+                    | Operation::RepositoryRead { .. }
                     | Operation::Fetch {}
                     | Operation::FetchSlice { .. }
                     | Operation::RefsPage { .. }

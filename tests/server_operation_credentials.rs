@@ -30,6 +30,98 @@ use wasm_git::{
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn strict_repository_read_is_bound_to_subject_request_and_current_policy() {
+    let temp = Temp::new();
+    fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let repo = Repository::init(temp.0.join("project")).unwrap();
+    let branch = repo.state().unwrap().head;
+    let files = BTreeMap::from([("main.wasm".to_owned(), WASM.to_vec())]);
+    let commit = repo
+        .commit_files_on_branch(&files, "first", &[], &branch, None, None)
+        .unwrap();
+    set_policy(&temp.0, 0, policy(true, true));
+    let server = Server::start(&temp.0, true, None);
+    let view = protocol::RepositoryReadRequest {
+        version: 1,
+        command: protocol::RepositoryReadCommand::Snapshot {
+            commit: Some(commit.clone()),
+        },
+    };
+    let snapshot = request(
+        "project",
+        Operation::RepositoryRead {
+            request: view.clone(),
+        },
+    );
+    let issued = issuance(
+        451,
+        "alice",
+        "read-snapshot",
+        snapshot.clone(),
+        &[],
+        now() + 120,
+    );
+    issue(&temp.0, &issued);
+    let (response, payload) = rpc(&server.address, "read-snapshot", &snapshot, &[]).packet();
+    assert!(response.ok);
+    let reply: protocol::RepositoryReadReply = binary::decode(&payload).unwrap();
+    reply.validate_for(&view).unwrap();
+    match reply {
+        protocol::RepositoryReadReply::Snapshot {
+            commit: Some(actual),
+            parents,
+            files,
+            ..
+        } => {
+            assert_eq!(actual, commit);
+            assert!(parents.is_empty());
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "main.wasm");
+        }
+        _ => panic!("unexpected snapshot"),
+    }
+    let file = protocol::RepositoryReadRequest {
+        version: 1,
+        command: protocol::RepositoryReadCommand::File {
+            commit: commit.clone(),
+            path: "main.wasm".into(),
+            offset: 0,
+        },
+    };
+    let file_request = request(
+        "project",
+        Operation::RepositoryRead {
+            request: file.clone(),
+        },
+    );
+    rpc(&server.address, "read-snapshot", &file_request, &[]).denied();
+    let issued = issuance(
+        452,
+        "alice",
+        "read-file",
+        file_request.clone(),
+        &[],
+        now() + 120,
+    );
+    issue(&temp.0, &issued);
+    let (response, payload) = rpc(&server.address, "read-file", &file_request, &[]).packet();
+    assert!(response.ok);
+    let reply: protocol::RepositoryReadReply = binary::decode(&payload).unwrap();
+    reply.validate_for(&file).unwrap();
+    match reply {
+        protocol::RepositoryReadReply::File { bytes, sha256, .. } => {
+            assert_eq!(bytes, WASM);
+            assert_eq!(sha256, hash(WASM));
+        }
+        _ => panic!("unexpected file"),
+    }
+    let other = request("other", Operation::RepositoryRead { request: file });
+    rpc(&server.address, "read-file", &other, &[]).denied();
+    set_policy(&temp.0, 1, policy(true, false));
+    rpc(&server.address, "read-file", &file_request, &[]).denied();
+}
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {

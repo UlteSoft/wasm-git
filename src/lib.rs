@@ -434,6 +434,7 @@ pub fn client_main() {
         "version" if args.len() == 3 && args[2] == "--build-options" => serde_json::to_string_pretty(&json!({"version":env!("CARGO_PKG_VERSION"),"backend":"native_wasm_git","original_wasm_bytes":true,"pointer_width":usize::BITS,"object_hash":"sha256","client":cfg!(feature="client"),"server":cfg!(feature="server"),"host_os":if cfg!(target_os="wasi") { "wasi" } else { std::env::consts::OS },"host_arch":std::env::consts::ARCH,"host_threads":!cfg!(target_family="wasm"),"host_processes":!cfg!(target_family="wasm"),"host_network":!cfg!(target_family="wasm"),"directory_fsync":cfg!(unix)})).map_err(|error|error.to_string()),
         "pool" => remote::pool_cli(&args[1..]),
         "retention-rpc" => remote::retention_cli(&args[2..]),
+        "repository-read-rpc" => remote::repository_read_cli(&args[2..]),
         "integration-capabilities" if args.len() == 2 => serde_json::to_string(&protocol::IntegrationCapabilities::current()).map_err(|e| e.to_string()),
         "integration-validate" => remote::integration_validate_cli(&args[2..]),
         "upload-binding" => remote::upload_binding_cli(&args[2..]),

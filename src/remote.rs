@@ -1129,6 +1129,41 @@ fn persist_upload_recovery(
 
 /// JSON is decoded and validated by the same native types used by the server.
 /// Credentials use the normal WASM_GIT_REMOTE_TOKEN mechanism, never arguments.
+pub fn repository_read_cli(args: &[String]) -> RepositoryResult<String> {
+    let [url] = args else {
+        return Err("usage: wasm-git --format json repository-read-rpc URL < REQUEST.json".into());
+    };
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(65_537)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() > 65_536 {
+        return Err("repository read request exceeds 64 KiB".into());
+    }
+    let request: protocol::RepositoryReadRequest = serde_json::from_slice(&input)
+        .map_err(|e| format!("invalid repository read request: {e}"))?;
+    request.validate()?;
+    let remote = Remote {
+        version: 1,
+        name: "read".into(),
+        url: url.clone(),
+        allow_insecure_http: false,
+    };
+    let (_, bytes) = exchange(
+        &remote,
+        Operation::RepositoryRead {
+            request: request.clone(),
+        },
+        &[],
+        false,
+    )?;
+    let reply: protocol::RepositoryReadReply = crate::binary::decode(&bytes)?;
+    reply.validate_for(&request)?;
+    serde_json::to_string(&reply).map_err(|e| e.to_string())
+}
+
 pub fn retention_cli(args: &[String]) -> RepositoryResult<String> {
     let [url] = args else {
         return Err("usage: wasm-git --format json retention-rpc URL < REQUEST.json".into());

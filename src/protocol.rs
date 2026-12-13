@@ -344,6 +344,9 @@ pub enum RefNamespace {
 #[serde(deny_unknown_fields)]
 pub enum Operation {
     Advertise {},
+    RepositoryRead {
+        request: RepositoryReadRequest,
+    },
     Fetch {},
     FetchSlice {
         offset: u64,
@@ -421,6 +424,159 @@ pub enum Operation {
     QueryChunk {
         chunk: ScopedChunkIdentity,
     },
+}
+
+/// Each read is one exact operation-credential-bound RPC. This is intentionally
+/// separate from the multi-request interactive clone and ls-remote commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryReadRequest {
+    pub version: u32,
+    pub command: RepositoryReadCommand,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum RepositoryReadCommand {
+    Snapshot {
+        commit: Option<String>,
+    },
+    File {
+        commit: String,
+        path: String,
+        offset: u64,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryReadEntry {
+    pub path: String,
+    pub oid: String,
+    pub size: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum RepositoryReadReply {
+    Snapshot {
+        version: u32,
+        branch: String,
+        commit: Option<String>,
+        parents: Vec<String>,
+        files: Vec<RepositoryReadEntry>,
+    },
+    File {
+        version: u32,
+        commit: String,
+        path: String,
+        oid: String,
+        sha256: String,
+        size: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+}
+impl RepositoryReadRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err("invalid repository read version".into());
+        }
+        match &self.command {
+            RepositoryReadCommand::Snapshot { commit } => {
+                if let Some(id) = commit {
+                    crate::binary::oid(id)?;
+                }
+            }
+            RepositoryReadCommand::File {
+                commit,
+                path,
+                offset,
+            } => {
+                crate::binary::oid(commit)?;
+                crate::repository::validate_tree_path(path)?;
+                if *offset > NODE_SAFE_INTEGER_MAX {
+                    return Err("read offset exceeds bound".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl RepositoryReadReply {
+    pub fn validate_for(&self, request: &RepositoryReadRequest) -> Result<(), String> {
+        request.validate()?;
+        match (&request.command, self) {
+            (
+                RepositoryReadCommand::Snapshot { commit: wanted },
+                Self::Snapshot {
+                    version,
+                    branch,
+                    commit,
+                    parents,
+                    files,
+                },
+            ) => {
+                if *version != 1
+                    || wanted
+                        .as_ref()
+                        .is_some_and(|wanted| Some(wanted) != commit.as_ref())
+                    || parents.len() > 4096
+                    || files.len() > 4096
+                {
+                    return Err("invalid repository snapshot".into());
+                }
+                crate::repository::validate_ref_name(branch)?;
+                if let Some(id) = commit {
+                    crate::binary::oid(id)?;
+                }
+                if commit.is_none() && (!parents.is_empty() || !files.is_empty()) {
+                    return Err("unborn snapshot has content".into());
+                }
+                for parent in parents {
+                    crate::binary::oid(parent)?;
+                }
+                let mut paths = std::collections::BTreeSet::new();
+                for entry in files {
+                    crate::repository::validate_tree_path(&entry.path)?;
+                    crate::binary::oid(&entry.oid)?;
+                    if entry.size > NODE_SAFE_INTEGER_MAX || !paths.insert(&entry.path) {
+                        return Err("invalid repository entry".into());
+                    }
+                }
+            }
+            (
+                RepositoryReadCommand::File {
+                    commit: wanted,
+                    path: wanted_path,
+                    offset: wanted_offset,
+                },
+                Self::File {
+                    version,
+                    commit,
+                    path,
+                    oid,
+                    sha256,
+                    size,
+                    offset,
+                    bytes,
+                },
+            ) => {
+                if *version != 1
+                    || wanted != commit
+                    || wanted_path != path
+                    || wanted_offset != offset
+                    || *size > NODE_SAFE_INTEGER_MAX
+                    || *offset > *size
+                    || bytes.len() > TRANSFER_CHUNK
+                    || (*size - *offset).min(TRANSFER_CHUNK as u64) != bytes.len() as u64
+                {
+                    return Err("invalid repository file slice".into());
+                }
+                crate::binary::oid(oid)?;
+                crate::binary::oid(sha256)?;
+            }
+            _ => return Err("repository read response does not match request".into()),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1438,6 +1594,14 @@ pub fn validate_node_safe_json(input: &[u8]) -> Result<(), String> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntegrationValidation {
+    RepositoryReadRequest {
+        request: RepositoryReadRequest,
+    },
+    RepositoryReadCliReply {
+        request: RepositoryReadRequest,
+        process_exit: i32,
+        response: CommandEnvelope<RepositoryReadReply>,
+    },
     ChunkIdentity {
         chunk: ScopedChunkIdentity,
     },
@@ -1594,6 +1758,18 @@ pub enum IntegrationValidation {
 impl IntegrationValidation {
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::RepositoryReadRequest { request } => request.validate(),
+            Self::RepositoryReadCliReply {
+                request,
+                process_exit,
+                response,
+            } => {
+                request.validate()?;
+                if let Some(reply) = response.validate_for("repository-read-rpc", *process_exit)? {
+                    reply.validate_for(request)?;
+                }
+                Ok(())
+            }
             Self::OperationRecoveryRequest { request } => request.validate(),
             Self::OperationRecoveryCliReply {
                 request,

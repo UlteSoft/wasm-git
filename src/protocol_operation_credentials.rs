@@ -24,6 +24,7 @@ impl Request {
         repository_component(actor)?;
         let identity = match &self.operation {
             Operation::Advertise {}
+            | Operation::RepositoryRead { .. }
             | Operation::Fetch {}
             | Operation::FetchSlice { .. }
             | Operation::ObjectSlice { .. }
