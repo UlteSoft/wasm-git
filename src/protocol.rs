@@ -9,6 +9,7 @@ pub const TRANSFER_CHUNK: usize = 1024 * 1024;
 pub const SCOPED_UPLOAD_STATUS_VERSION: u32 = 2;
 pub const RETENTION_VERSION: u32 = 2;
 pub const SERVER_POLICY_VERSION: u32 = 3;
+pub const MAX_POLICY_PRINCIPALS: usize = 32_768;
 pub const NODE_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
 pub const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
@@ -123,19 +124,19 @@ pub struct PolicyGrant {
 
 impl ServerPolicy {
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != SERVER_POLICY_VERSION || self.principals.len() > 4096 {
+        if self.version != SERVER_POLICY_VERSION || self.principals.len() > MAX_POLICY_PRINCIPALS {
             return Err("invalid policy version or principal count".into());
         }
-        let mut names = std::collections::BTreeSet::new();
-        let mut tokens = std::collections::BTreeSet::new();
+        let mut names = std::collections::HashSet::with_capacity(self.principals.len());
+        let mut tokens = std::collections::HashSet::new();
         for principal in &self.principals {
             repository_component(&principal.name)?;
-            if !names.insert(&principal.name) {
+            if !names.insert(principal.name.as_str()) {
                 return Err("duplicate policy principal".into());
             }
             if let Some(hash) = &principal.token_sha256 {
                 crate::binary::oid(hash)?;
-                if !tokens.insert(hash) {
+                if !tokens.insert(hash.as_str()) {
                     return Err("duplicate policy credential".into());
                 }
             }
@@ -165,13 +166,16 @@ impl ServerPolicy {
         Ok(())
     }
 
-    pub fn digest(&self) -> Result<String, String> {
+    pub(crate) fn encode_validated(&self) -> Result<(Vec<u8>, String), String> {
         use sha2::Digest;
         self.validate()?;
-        Ok(format!(
-            "{:x}",
-            sha2::Sha256::digest(crate::binary::encode(self)?)
-        ))
+        let bytes = crate::binary::encode(self)?;
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        Ok((bytes, digest))
+    }
+
+    pub fn digest(&self) -> Result<String, String> {
+        self.encode_validated().map(|(_, digest)| digest)
     }
 }
 
@@ -3235,6 +3239,101 @@ pub fn read_complete_packet<T: DeserializeOwned + Serialize>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn policy_scales_to_10k_exact_grants_and_enforces_32768_principal_cap() {
+        use sha2::{Digest, Sha256};
+
+        let empty = ServerPolicy {
+            version: SERVER_POLICY_VERSION,
+            principals: Vec::new(),
+        };
+        let empty_bytes = crate::binary::encode(&empty).unwrap();
+        assert_eq!(
+            empty.digest().unwrap(),
+            format!("{:x}", Sha256::digest(&empty_bytes))
+        );
+
+        let ten_k_principals: Vec<PolicyPrincipal> = (0..10_000)
+            .map(|i| PolicyPrincipal {
+                name: format!("acct-{i:05}"),
+                token_sha256: (i % 2 == 0).then(|| format!("{:064x}", i as u64 + 1)),
+                grants: vec![
+                    PolicyGrant {
+                        repository: format!("acct-{i:05}/*"),
+                        read: true,
+                        write: vec!["refs/heads/*".into(), "refs/tags/*".into()],
+                        force: false,
+                        create: true,
+                        release_retention: true,
+                        expires_at: None,
+                    },
+                    PolicyGrant {
+                        repository: format!("shared/exact-repo-{i:05}"),
+                        read: true,
+                        write: vec![
+                            "refs/heads/main".into(),
+                            format!("refs/heads/dev-{i:05}"),
+                        ],
+                        force: false,
+                        create: false,
+                        release_retention: i % 3 == 0,
+                        expires_at: Some(1_900_000_000 + i as u64),
+                    },
+                ],
+            })
+            .collect();
+        let ten_k = ServerPolicy {
+            version: SERVER_POLICY_VERSION,
+            principals: ten_k_principals,
+        };
+        let (encoded, digest) = ten_k.encode_validated().unwrap();
+        assert_eq!(ten_k.digest().unwrap(), digest);
+        let decoded: ServerPolicy = crate::binary::decode(&encoded).unwrap();
+        assert_eq!(decoded.principals.len(), 10_000);
+        assert_eq!(decoded.digest().unwrap(), digest);
+
+        let update = PolicyUpdateRequest {
+            version: 1,
+            operation_id: "a".repeat(64),
+            expected_generation: 0,
+            policy: ten_k,
+        };
+        let json_bytes = serde_json::to_vec(&update).unwrap();
+        validate_node_safe_json(&json_bytes).unwrap();
+        let parsed: PolicyUpdateRequest = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(parsed.policy.digest().unwrap(), digest);
+
+        let mut max_principals: Vec<PolicyPrincipal> = (0..MAX_POLICY_PRINCIPALS)
+            .map(|i| PolicyPrincipal {
+                name: format!("p{i:05}"),
+                token_sha256: None,
+                grants: Vec::new(),
+            })
+            .collect();
+        let max_policy = ServerPolicy {
+            version: SERVER_POLICY_VERSION,
+            principals: max_principals.clone(),
+        };
+        let max_bytes = crate::binary::encode(&max_policy).unwrap();
+        let max_decoded: ServerPolicy = crate::binary::decode(&max_bytes).unwrap();
+        max_decoded.validate().unwrap();
+        assert_eq!(max_decoded.principals.len(), MAX_POLICY_PRINCIPALS);
+
+        max_principals.push(PolicyPrincipal {
+            name: "overflow".into(),
+            token_sha256: None,
+            grants: Vec::new(),
+        });
+        let over_limit = ServerPolicy {
+            version: SERVER_POLICY_VERSION,
+            principals: max_principals,
+        };
+        assert!(over_limit
+            .validate()
+            .unwrap_err()
+            .contains("principal count"));
+    }
+
     use super::*;
 
     #[test]

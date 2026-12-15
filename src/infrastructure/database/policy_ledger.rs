@@ -576,13 +576,24 @@ fn credential_lookup(
 }
 
 fn check_policy_credentials(connection: &Connection, policy: &ServerPolicy) -> Result<(), String> {
-    if credential_features(connection)?.0 {
-        for principal in &policy.principals {
-            if let Some(token) = &principal.token_sha256 {
-                if credential_lookup(connection, token, CredentialIndex::Token)?.is_some() {
-                    return Err("policy credential collides with an operation credential".into());
-                }
-            }
+    if !credential_features(connection)?.0 {
+        return Ok(());
+    }
+    let populated: bool = database(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_credentials)", [], |row| row.get(0),
+    ))?;
+    if !populated {
+        return Ok(());
+    }
+    let mut lookup = database(connection.prepare(
+        "SELECT EXISTS(SELECT 1 FROM operation_credentials WHERE token_sha256 = ?1)",
+    ))?;
+    for token in policy.principals.iter().filter_map(|p| p.token_sha256.as_ref()) {
+        if database(lookup.query_row([token], |row| row.get::<_, bool>(0)))? {
+            // Preserve the validation of the existing credential and its index.
+            credential_lookup(connection, token, CredentialIndex::Token)?
+                .ok_or("operation credential index mismatch")?;
+            return Err("policy credential collides with an operation credential".into());
         }
     }
     Ok(())
@@ -750,6 +761,7 @@ fn decide(
     if outcome == PolicyUpdateOutcome::Applied {
         check_policy_credentials(connection, &request.policy)?;
     }
+    let (policy, policy_sha256) = request.policy.encode_validated()?;
     let receipt = PolicyUpdateReceipt {
         version: 1,
         operation_id: request.operation_id.clone(),
@@ -760,7 +772,7 @@ fn decide(
         } else {
             current.generation
         },
-        policy_sha256: request.policy.digest()?,
+        policy_sha256,
     };
     receipt.validate()?;
     let bytes = crate::binary::encode(&receipt)?;
@@ -774,7 +786,6 @@ fn decide(
         params![receipt.operation_id, applied_generation, bytes],
     ))?;
     if outcome == PolicyUpdateOutcome::Applied {
-        let policy = crate::binary::encode(&request.policy)?;
         if policy.len() > MAX_POLICY_BYTES {
             return Err("policy exceeds 16 MiB".into());
         }
@@ -1432,6 +1443,29 @@ pub(super) fn audit_import_legacy(
     tx.commit().map_err(|error| {
         format!("legacy audit import outcome unknown; query the original operation: {error}")
     })
+}
+
+/// A newly provisioned strict holder may have no users or repositories yet.
+/// Initialize the same empty credential schema as first issuance, without
+/// granting access, inventing a receipt or silently converting a legacy root.
+pub(super) fn initialize_empty_strict(root: &Path) -> Result<(), String> {
+    let _process_lock = process_lock()?;
+    let mut connection = existing(root)?.ok_or("authorization store is not initialized")?;
+    let tx = database(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let current = current_in(&tx)?;
+    if current.operation_credentials
+        || current.generation != 1
+        || !current.policy.is_some_and(|p| p.principals.is_empty())
+        || !audit_schema(&tx)?
+    {
+        return Ok(());
+    }
+    create_credential_schema(&tx)?;
+    database(tx.pragma_update(None, "user_version", AUDIT_CREDENTIAL_SCHEMA_VERSION))?;
+    if credential_features(&tx)? != (true, true) {
+        return Err("could not initialize strict operation credentials".into());
+    }
+    database(tx.commit())
 }
 
 pub(super) fn credential_issue_audited(

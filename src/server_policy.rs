@@ -152,6 +152,11 @@ fn load_guard(root: &Path, policy_enabled: bool, exclusive: bool) -> Result<Guar
     })
 }
 
+pub(super) fn initialize_empty_strict(root: &Path) -> Result<(), String> {
+    let _gate = gate(root, true)?;
+    ledger::initialize_empty_strict(root)
+}
+
 pub(super) fn set(
     root: &Path,
     request: &PolicyUpdateRequest,

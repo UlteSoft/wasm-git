@@ -2207,6 +2207,9 @@ pub fn run(args: &[String]) -> Result<String, String> {
     }
     if let Some(path) = &policy_file {
         policy::bootstrap(&root, path)?;
+        if require_operation_credentials {
+            policy::initialize_empty_strict(&root)?;
+        }
     }
     {
         let guard = policy::request_guard(&root, policy_enabled)?;
